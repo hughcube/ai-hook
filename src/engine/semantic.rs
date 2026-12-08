@@ -1233,11 +1233,16 @@ pub fn extract_executable_and_subcommand(normalized: &str) -> (String, Option<St
         while i < words.len() {
             let w = &words[i];
             if w.starts_with('-') {
-                // Git -C /path, docker --context ctx, etc.
-                if (w == "-C" || w == "-c" || w == "--git-dir" || w == "--work-tree")
-                    && !w.contains('=')
-                    && i + 1 < words.len()
-                {
+                let is_global_val_flag = !w.contains('=')
+                    && ((exec_lower == "git"
+                        && matches!(w.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree"))
+                        || (exec_lower == "kubectl" && is_container_exec_value_flag(w.as_str()))
+                        || (exec_lower == "docker"
+                            && matches!(
+                                w.as_str(),
+                                "-H" | "--host" | "--context" | "--config" | "-l" | "--log-level"
+                            )));
+                if is_global_val_flag && i + 1 < words.len() {
                     i += 2;
                     continue;
                 }
@@ -1500,7 +1505,10 @@ pub fn split_compound_segments(command: &str) -> Vec<String> {
                 continue;
             }
 
-            if b == b';' || b == b'|' || b == b'\n' || b == b'\r' || b == b'&' {
+            let is_redir_amp = b == b'&'
+                && ((i > 0 && bytes[i - 1] == b'>')
+                    || (i + 1 < bytes.len() && bytes[i + 1] == b'>'));
+            if !is_redir_amp && (b == b';' || b == b'|' || b == b'\n' || b == b'\r' || b == b'&') {
                 let seg = command[start..i].trim();
                 if !seg.is_empty() {
                     segments.push(seg.to_string());
@@ -1717,6 +1725,78 @@ pub fn extract_flags_from_str(s: &str) -> Vec<String> {
     flags
 }
 
+fn unwrap_ssh_remote_arg(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let chars: Vec<char> = inner.chars().collect();
+        let mut idx = 0;
+        while idx < chars.len() {
+            if chars[idx] == '\\' && idx + 1 < chars.len() && matches!(chars[idx + 1], '"' | '\\') {
+                out.push(chars[idx + 1]);
+                idx += 2;
+                continue;
+            }
+            out.push(chars[idx]);
+            idx += 1;
+        }
+        return out;
+    }
+    trimmed.to_string()
+}
+
+fn is_container_exec_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-n" | "--namespace"
+            | "-c"
+            | "--container"
+            | "-u"
+            | "--user"
+            | "-e"
+            | "--env"
+            | "-w"
+            | "--workdir"
+            | "--env-file"
+            | "--context"
+            | "--kubeconfig"
+            | "--request-timeout"
+            | "--pod-running-timeout"
+            | "--server"
+            | "-s"
+            | "--token"
+            | "--cluster"
+            | "--certificate-authority"
+            | "--client-certificate"
+            | "--client-key"
+            | "--username"
+            | "--password"
+            | "--as"
+            | "--as-group"
+            | "--as-uid"
+            | "-v"
+            | "--v"
+            | "--log-flush-frequency"
+            | "--detach-keys"
+            | "--cgroupns"
+            | "--platform"
+            | "--pid"
+            | "--ipc"
+            | "--network"
+            | "--uts"
+            | "--userns"
+            | "--security-opt"
+            | "--device"
+            | "--volume"
+            | "--volumes-from"
+            | "--profile"
+    )
+}
+
 /// Extract remote execution script (ssh, sftp) or container exec (docker exec, kubectl exec).
 pub fn extract_remote_or_container_command(
     executable: &str,
@@ -1728,7 +1808,28 @@ pub fn extract_remote_or_container_command(
         while i < words.len() {
             let w = &words[i];
             if w.starts_with('-') {
-                if matches!(w.as_str(), "-p" | "-i" | "-l" | "-o" | "-c" | "-b" | "-F")
+                if !w.contains('=')
+                    && matches!(
+                        w.as_str(),
+                        "-p" | "-i"
+                            | "-l"
+                            | "-o"
+                            | "-c"
+                            | "-b"
+                            | "-F"
+                            | "-J"
+                            | "-D"
+                            | "-L"
+                            | "-R"
+                            | "-W"
+                            | "-w"
+                            | "-m"
+                            | "-O"
+                            | "-I"
+                            | "-B"
+                            | "-E"
+                            | "-S"
+                    )
                     && i + 1 < words.len()
                 {
                     i += 2;
@@ -1740,12 +1841,15 @@ pub fn extract_remote_or_container_command(
             // First non-option word is host
             if i + 1 < words.len() {
                 let remote_words = &words[i + 1..];
-                let remote_cmd = remote_words.join(" ");
-                let clean_remote = remote_cmd.trim_matches(|c| c == '\'' || c == '"').trim();
+                let clean_remote = if remote_words.len() == 1 {
+                    unwrap_ssh_remote_arg(&remote_words[0])
+                } else {
+                    remote_words.join(" ").trim().to_string()
+                };
                 if !clean_remote.is_empty() {
                     return Some(UnwrappedScript {
                         interpreter: "ssh".to_string(),
-                        code: clean_remote.to_string(),
+                        code: clean_remote,
                     });
                 }
             }
@@ -1757,29 +1861,46 @@ pub fn extract_remote_or_container_command(
             let mut i = exec_idx + 1;
             while i < words.len() {
                 let w = &words[i];
-                if w == "--" && i + 1 < words.len() {
-                    let cmd = words[i + 1..].join(" ");
-                    return Some(UnwrappedScript {
-                        interpreter: executable.to_string(),
-                        code: cmd,
-                    });
-                }
-                if !w.starts_with('-') {
+                if w == "--" {
                     if i + 1 < words.len() {
                         let cmd = words[i + 1..].join(" ");
-                        let clean = if let Some(stripped) = cmd.strip_prefix("-- ") {
-                            stripped
-                        } else {
-                            &cmd
-                        };
-                        return Some(UnwrappedScript {
-                            interpreter: executable.to_string(),
-                            code: clean.trim().to_string(),
-                        });
+                        let clean = cmd.trim();
+                        if !clean.is_empty() {
+                            return Some(UnwrappedScript {
+                                interpreter: executable.to_string(),
+                                code: clean.to_string(),
+                            });
+                        }
                     }
                     break;
                 }
-                i += 1;
+                if w.starts_with('-') {
+                    if !w.contains('=')
+                        && is_container_exec_value_flag(w.as_str())
+                        && i + 1 < words.len()
+                        && words[i + 1] != "--"
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let rest = &words[i + 1..];
+                let cmd_slice = if rest.first().is_some_and(|t| t == "--") {
+                    &rest[1..]
+                } else {
+                    rest
+                };
+                let clean = cmd_slice.join(" ");
+                let clean = clean.trim();
+                if !clean.is_empty() {
+                    return Some(UnwrappedScript {
+                        interpreter: executable.to_string(),
+                        code: clean.to_string(),
+                    });
+                }
+                break;
             }
         }
     }
@@ -1793,13 +1914,54 @@ struct SubAnalysis {
     unwrapped: Vec<UnwrappedScript>,
 }
 
+const MAX_SUB_ANALYSIS_DEPTH: usize = 4;
+
+fn merge_sub_analysis(
+    target_execs: &mut Vec<String>,
+    target_flags: &mut Vec<String>,
+    target_cmds: &mut Vec<CommandSegment>,
+    target_unwrapped: &mut Vec<UnwrappedScript>,
+    sub: SubAnalysis,
+) {
+    for e in sub.executables {
+        push_unique_exec(target_execs, &e);
+    }
+    for f in sub.flags {
+        push_unique_flag(target_flags, &f);
+    }
+    target_cmds.extend(sub.commands);
+    for u in sub.unwrapped {
+        if !target_unwrapped
+            .iter()
+            .any(|existing| existing.interpreter == u.interpreter && existing.code == u.code)
+        {
+            target_unwrapped.push(u);
+        }
+    }
+}
+
 fn analyze_sub_command(sub: &str) -> SubAnalysis {
+    analyze_sub_command_with_depth(sub, 0)
+}
+
+fn analyze_sub_command_with_depth(sub: &str, depth: usize) -> SubAnalysis {
     let mut executables = Vec::new();
     let mut flags = Vec::new();
     let mut commands = Vec::new();
     let mut unwrapped = Vec::new();
 
+    if depth > MAX_SUB_ANALYSIS_DEPTH {
+        return SubAnalysis {
+            executables,
+            flags,
+            commands,
+            unwrapped,
+        };
+    }
+
     let segments = split_compound_segments(sub);
+    let mut prev_raw_seg: Option<String> = None;
+
     for seg in &segments {
         let clean = strip_redirections(seg);
         let (seg_norm, _, _) = strip_wrappers(&clean);
@@ -1808,20 +1970,41 @@ fn analyze_sub_command(sub: &str) -> SubAnalysis {
         let (seg_flags, seg_args) = extract_flags_and_args(&words, seg_sub.as_deref());
 
         for f in &seg_flags {
-            if !flags.contains(f) {
-                flags.push(f.clone());
-            }
+            push_unique_flag(&mut flags, f);
         }
 
         if !seg_exec.is_empty() {
-            let e = seg_exec.to_ascii_lowercase();
-            if !executables.contains(&e) {
-                executables.push(e);
-            }
+            push_unique_exec(&mut executables, &seg_exec);
             let mut seg_unwrapped = Vec::new();
             if let Some(slot) = extract_code_slot(&seg_exec, seg, &words) {
                 seg_unwrapped.push(slot);
             }
+            if seg_unwrapped.is_empty()
+                && let Some(ref prev) = prev_raw_seg
+                && let Some(piped) = extract_pipeline_producer_payload(prev, &seg_exec)
+            {
+                seg_unwrapped.push(piped);
+            }
+
+            let shell_scripts: Vec<String> = seg_unwrapped
+                .iter()
+                .filter(|u| {
+                    matches!(
+                        u.interpreter.as_str(),
+                        "bash" | "sh" | "zsh" | "ksh" | "dash"
+                    )
+                })
+                .map(|u| u.code.clone())
+                .collect();
+
+            for u in &seg_unwrapped {
+                if !unwrapped.iter().any(|existing: &UnwrappedScript| {
+                    existing.interpreter == u.interpreter && existing.code == u.code
+                }) {
+                    unwrapped.push(u.clone());
+                }
+            }
+
             commands.push(CommandSegment {
                 raw: seg.clone(),
                 command: seg.clone(),
@@ -1836,41 +2019,35 @@ fn analyze_sub_command(sub: &str) -> SubAnalysis {
             });
 
             if let Some(remote) = extract_remote_or_container_command(&seg_exec, &seg_norm) {
-                let clean_r = strip_redirections(&remote.code);
-                let (remote_norm, _, _) = strip_wrappers(&clean_r);
-                let (r_exec, r_sub) = extract_executable_and_subcommand(&remote_norm);
-                let r_words = split_args(&remote_norm);
-                let (r_flags, r_args) = extract_flags_and_args(&r_words, r_sub.as_deref());
-                for f in &r_flags {
-                    if !flags.contains(f) {
-                        flags.push(f.clone());
-                    }
+                let nested = analyze_sub_command_with_depth(&remote.code, depth + 1);
+                merge_sub_analysis(
+                    &mut executables,
+                    &mut flags,
+                    &mut commands,
+                    &mut unwrapped,
+                    nested,
+                );
+                if !unwrapped
+                    .iter()
+                    .any(|u| u.interpreter == remote.interpreter && u.code == remote.code)
+                {
+                    unwrapped.push(remote);
                 }
-                if !r_exec.is_empty() {
-                    let re = r_exec.to_ascii_lowercase();
-                    if !executables.contains(&re) {
-                        executables.push(re);
-                    }
-                    let mut r_unwrapped = Vec::new();
-                    if let Some(slot) = extract_code_slot(&r_exec, &remote.code, &r_words) {
-                        r_unwrapped.push(slot);
-                    }
-                    commands.push(CommandSegment {
-                        raw: remote.code.clone(),
-                        command: remote.code.clone(),
-                        normalized: remote_norm,
-                        executable: r_exec,
-                        subcommand: r_sub,
-                        flags: r_flags,
-                        args: r_args,
-                        cwd: ".".to_string(),
-                        resolved_targets: Vec::new(),
-                        unwrapped: r_unwrapped,
-                    });
-                }
-                unwrapped.push(remote);
+            }
+
+            for inner_code in shell_scripts {
+                let nested = analyze_sub_command_with_depth(&inner_code, depth + 1);
+                merge_sub_analysis(
+                    &mut executables,
+                    &mut flags,
+                    &mut commands,
+                    &mut unwrapped,
+                    nested,
+                );
             }
         }
+
+        prev_raw_seg = Some(seg.clone());
     }
 
     SubAnalysis {
@@ -2275,6 +2452,7 @@ pub fn analyze_command_with_cwd(command: &str, initial_cwd: &str) -> CommandCont
 
     let mut executables: Vec<String> = Vec::new();
     let mut segments: Vec<CommandSegment> = Vec::new();
+    let mut top_shell_codes: Vec<String> = Vec::new();
 
     let raw_segs = split_compound_segments(command);
     let mut current_cwd = if initial_cwd.is_empty() {
@@ -2300,6 +2478,12 @@ pub fn analyze_command_with_cwd(command: &str, initial_cwd: &str) -> CommandCont
 
         // 1. Code slot extraction (e.g. mysql -e, psql -c, python -c)
         if let Some(slot) = extract_code_slot(&seg_exec, seg, &words) {
+            if matches!(
+                slot.interpreter.as_str(),
+                "bash" | "sh" | "zsh" | "ksh" | "dash"
+            ) {
+                top_shell_codes.push(slot.code.clone());
+            }
             seg_unwrapped.push(slot.clone());
             if !unwrapped
                 .iter()
@@ -2314,6 +2498,12 @@ pub fn analyze_command_with_cwd(command: &str, initial_cwd: &str) -> CommandCont
             && let Some(ref prev) = prev_raw_seg
             && let Some(piped) = extract_pipeline_producer_payload(prev, &seg_exec)
         {
+            if matches!(
+                piped.interpreter.as_str(),
+                "bash" | "sh" | "zsh" | "ksh" | "dash"
+            ) {
+                top_shell_codes.push(piped.code.clone());
+            }
             seg_unwrapped.push(piped.clone());
             if !unwrapped
                 .iter()
@@ -2362,14 +2552,18 @@ pub fn analyze_command_with_cwd(command: &str, initial_cwd: &str) -> CommandCont
                 extract_remote_or_container_command(&seg_exec, &seg_norm)
             {
                 let remote_act = analyze_sub_command(&remote_unwrapped.code);
-                for e in remote_act.executables {
-                    push_unique_exec(&mut executables, &e);
+                merge_sub_analysis(
+                    &mut executables,
+                    &mut flags,
+                    &mut segments,
+                    &mut unwrapped,
+                    remote_act,
+                );
+                if !unwrapped.iter().any(|u| {
+                    u.interpreter == remote_unwrapped.interpreter && u.code == remote_unwrapped.code
+                }) {
+                    unwrapped.push(remote_unwrapped);
                 }
-                for f in remote_act.flags {
-                    push_unique_flag(&mut flags, &f);
-                }
-                segments.extend(remote_act.commands);
-                unwrapped.push(remote_unwrapped);
             }
         }
 
@@ -2380,31 +2574,25 @@ pub fn analyze_command_with_cwd(command: &str, initial_cwd: &str) -> CommandCont
     let substitutions = extract_substitutions(command);
     for sub_cmd in &substitutions {
         let sub_act = analyze_sub_command(sub_cmd);
-        for e in sub_act.executables {
-            push_unique_exec(&mut executables, &e);
-        }
-        for f in sub_act.flags {
-            push_unique_flag(&mut flags, &f);
-        }
-        segments.extend(sub_act.commands);
-        unwrapped.extend(sub_act.unwrapped);
+        merge_sub_analysis(
+            &mut executables,
+            &mut flags,
+            &mut segments,
+            &mut unwrapped,
+            sub_act,
+        );
     }
 
-    // Also check unwrapped interpreter scripts (e.g. bash -c)
-    for u in &unwrapped {
-        if matches!(
-            u.interpreter.as_str(),
-            "bash" | "sh" | "zsh" | "ksh" | "dash"
-        ) {
-            let inner_act = analyze_sub_command(&u.code);
-            for e in inner_act.executables {
-                push_unique_exec(&mut executables, &e);
-            }
-            for f in inner_act.flags {
-                push_unique_flag(&mut flags, &f);
-            }
-            segments.extend(inner_act.commands);
-        }
+    // Also check top-level unwrapped interpreter scripts (e.g. bash -c)
+    for code in &top_shell_codes {
+        let inner_act = analyze_sub_command(code);
+        merge_sub_analysis(
+            &mut executables,
+            &mut flags,
+            &mut segments,
+            &mut unwrapped,
+            inner_act,
+        );
     }
 
     // Ensure sink is in executables
@@ -2730,5 +2918,41 @@ mod tests {
             ctx.is_search(),
             "Piped read-only query into mysql is search"
         );
+    }
+
+    #[test]
+    fn test_nested_ssh_kubectl_exec_env_psql_unwrapping() {
+        let cmd = r#"ssh lmWeb1 'kubectl exec -n lmmot-lmmot1 deploy/postgres -- env PGOPTIONS="-c default_transaction_read_only=on" psql -U we_customer -d we_customer -c "SELECT 1"'"#;
+        let ctx = analyze_command(cmd);
+
+        assert!(ctx.targets(&["ssh", "kubectl", "psql"]));
+        let psql_segs = ctx.find("psql");
+        assert_eq!(psql_segs.len(), 1);
+        assert_eq!(
+            psql_segs[0].unwrapped.first().map(|u| u.code.as_str()),
+            Some("SELECT 1")
+        );
+        assert!(
+            psql_segs[0]
+                .raw
+                .contains("default_transaction_read_only=on")
+        );
+
+        // Double-quoted outer ssh with escaped inner quotes + sh -c wrapper
+        let cmd_sh = r#"ssh lmKhLdyProdWeb1 "kubectl exec -n lmmot deploy/postgres -- sh -c \"PGOPTIONS='-c default_transaction_read_only=on' psql -U we_customer -d we_customer -c 'SELECT 1'\"""#;
+        let ctx_sh = analyze_command(cmd_sh);
+        let sh_psql_segs = ctx_sh.find("psql");
+        assert_eq!(sh_psql_segs.len(), 1);
+        assert_eq!(
+            sh_psql_segs[0].unwrapped.first().map(|u| u.code.as_str()),
+            Some("SELECT 1")
+        );
+
+        // kubectl global flags before `exec` + `2>&1` redirection must not split at `&`
+        let cmd_k8s_global = r#"kubectl --kubeconfig ~/.kube/lm.yaml -n lmmot-lmmot1 exec deploy/postgres -- psql -U we_customer -c "SELECT 1" 2>&1 | head -20"#;
+        let ctx_k8s = analyze_command(cmd_k8s_global);
+        assert_eq!(ctx_k8s.subcommand.as_deref(), Some("exec"));
+        assert!(!ctx_k8s.executables.contains(&"1".to_string()));
+        assert_eq!(ctx_k8s.find("psql").len(), 1);
     }
 }
