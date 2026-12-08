@@ -227,19 +227,21 @@ fn same_file(a: &Path, b: &Path) -> bool {
             .to_lowercase()
     }
 
-    if canonical(a) == canonical(b) {
-        return true;
-    }
-
     #[cfg(unix)]
-    {
+    fn same_inode(a: &Path, b: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-        }
+        matches!(
+            (std::fs::metadata(a), std::fs::metadata(b)),
+            (Ok(ma), Ok(mb)) if ma.dev() == mb.dev() && ma.ino() == mb.ino()
+        )
     }
 
-    false
+    #[cfg(not(unix))]
+    fn same_inode(_a: &Path, _b: &Path) -> bool {
+        false
+    }
+
+    canonical(a) == canonical(b) || same_inode(a, b)
 }
 
 /// File name the installer writes, and therefore the name to look for when
