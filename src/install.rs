@@ -605,6 +605,8 @@ pub fn handle_install(target_dir: Option<PathBuf>, force: bool) {
         return;
     }
 
+    crate::update::clean_old_temp_files(&dest_dir);
+
     // Check if the destination is already in PATH (no environment variables modified).
     let norm_dest = normalize_path_entry(&dest_dir);
     let in_path = path_entries

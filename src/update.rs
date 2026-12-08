@@ -565,7 +565,7 @@ pub fn handle_update(force: bool, repo: &str) -> Result<(), String> {
 
         for i in 0..zip.len() {
             let mut file = zip.by_index(i).map_err(|e| tf(Msg::M034, &[&e]))?;
-            let name = file.name().to_string();
+            let name = file.name().map_err(|e| tf(Msg::M034, &[&e]))?.into_owned();
             if name == binary_name
                 || name.ends_with(&format!("/{}", binary_name))
                 || name.ends_with(&format!("\\{}", binary_name))

@@ -1,6 +1,6 @@
 [package]
 name = "ai-hook"
-version = "3.3.16"
+version = "3.3.17"
 edition = "2024"
 authors = ["hugh.li"]
 description = "Ultra-fast, sandboxed rule engine for AI-agent hooks (Rust + QuickJS): one rule set for Claude Code, Codex, CodeBuddy/WorkBuddy, Antigravity, Gemini CLI and OpenCode"
@@ -18,7 +18,7 @@ rquickjs = { version = "0.12", features = ["std"] }
 ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
 flate2 = "1.0"
 tar = "0.4"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0", default-features = false, features = ["deflate"] }
 # Used to verify the SHA256SUMS.txt published alongside each release before a
 # downloaded binary is allowed to replace the running executable.
 sha2 = "0.10"

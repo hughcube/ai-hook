@@ -137,12 +137,15 @@ thread_local! {
 }
 
 fn profile_enabled() -> bool {
-    std::env::var("AI_HOOK_PROFILE")
-        .map(|v| {
-            let v = v.trim().to_ascii_lowercase();
-            v == "1" || v == "true" || v == "on"
-        })
-        .unwrap_or(false)
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("AI_HOOK_PROFILE")
+            .map(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                v == "1" || v == "true" || v == "on"
+            })
+            .unwrap_or(false)
+    })
 }
 
 /// Wall-clock instant at which the OS created this process.
@@ -293,15 +296,16 @@ fn is_likely_script_or_path(s: &str) -> bool {
     if s.contains('/') || s.contains('\\') {
         return true;
     }
-    if std::path::Path::new(s).exists() {
+    if let Some((_, ext)) = s.rsplit_once('.')
+        && (ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+            || ext.eq_ignore_ascii_case("ts")
+            || ext.eq_ignore_ascii_case("json"))
+    {
         return true;
     }
-    let lower = s.to_lowercase();
-    lower.ends_with(".js")
-        || lower.ends_with(".mjs")
-        || lower.ends_with(".cjs")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".json")
+    std::path::Path::new(s).exists()
 }
 
 /// Checks whether a flag name (e.g. "no-gui" or "t") is a recognized option
@@ -532,8 +536,10 @@ fn parse_simple_args(args: &[OsString]) -> Option<Cli> {
             continue;
         }
 
-        // 4. First positional. A subcommand belongs to clap; anything else is a script path.
-        if SUBCOMMANDS.contains(&arg) {
+        // 4. First positional. A subcommand belongs to clap; unknown bare words
+        // must still flow through `process_and_filter_args` to emit the
+        // unrecognized-command diagnostic.
+        if SUBCOMMANDS.contains(&arg) || !is_likely_script_or_path(arg) {
             return None;
         }
         cli.scripts.extend(args[i..].iter().map(PathBuf::from));
@@ -550,6 +556,17 @@ fn parse_args() -> Cli {
 
     if rest.is_empty() {
         return Cli::default();
+    }
+
+    // Fast path for normal hook invocations: avoid allocating filtered Vec or
+    // checking unknown options unless help/version, subcommands, or unknown
+    // flags/positionals require full preprocessing or clap.
+    if !rest.iter().any(|a| {
+        let s = a.to_string_lossy();
+        s == "-h" || s == "--help" || s == "-V" || s == "--version"
+    }) && let Some(cli) = parse_simple_args(&rest)
+    {
+        return cli;
     }
 
     // 1. Process and filter args: catch unrecognized subcommands & ignore unknown options
@@ -618,11 +635,6 @@ fn main() {
     // any output happens when the GUI-subsystem binary lacks handles.
     #[cfg(windows)]
     attach_parent_console();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        ai_hook::update::clean_old_temp_files(parent);
-    }
     prof_init!();
     // First mark = the invisible prefix: PE mapping, DLL loading, relocations,
     // C + Rust runtime init. On Windows this is most of the hook's latency.
@@ -734,11 +746,13 @@ fn collect_target_rules(args: &Cli, extra_scripts: Option<&[PathBuf]>) -> Vec<Pa
 /// Prints hook output only when non-empty (empty output = allow / no decision
 /// in every host protocol, so we must never print whitespace-only noise).
 fn print_output(output: &str) {
-    if !output.is_empty() {
-        outln!("{}", output);
-    }
     use std::io::Write;
-    let flush = std::io::stdout().flush();
+    let flush = if output.is_empty() {
+        Ok(())
+    } else {
+        outln!("{}", output);
+        std::io::stdout().flush()
+    };
     // Final mark is taken after flushing the decision, so it reflects the
     // whole lifecycle; everything after it is `exit()` teardown.
     prof_mark!("⑦ 输出已写出");
@@ -844,8 +858,8 @@ fn handle_dispatch(args: &Cli) {
         let dec = HookDecision::Deny {
             reason: reason.clone(),
         };
-        let out = dec.to_json_output(&ctx, None);
         if let Some(mut col) = debug_collector {
+            let out = dec.to_json_output(&ctx, None);
             let l = lang();
             col.parse_failed = true;
             col.disposition = Some(DispositionTrace {
@@ -898,8 +912,8 @@ fn handle_dispatch(args: &Cli) {
         let dec = HookDecision::Deny {
             reason: reason.clone(),
         };
-        let out = dec.to_json_output(&ctx, None);
         if let Some(mut col) = debug_collector {
+            let out = dec.to_json_output(&ctx, None);
             let l = lang();
             col.disposition = Some(DispositionTrace {
                 engine_action: "Deny".to_string(),
@@ -958,18 +972,15 @@ fn handle_dispatch(args: &Cli) {
                 GuiDialog::confirm_detailed(prompt_title, &reason, "", &prompt_agent, timeout);
             let approved = dlg_res.is_approved();
             let dlg_dur = t_dlg.elapsed().as_secs_f64() * 1000.0;
-            let (dec, out) = if approved {
-                let d = HookDecision::Allow;
-                let o = d.to_json_output(&ctx, None);
-                (d, o)
+            let dec = if approved {
+                HookDecision::Allow
             } else {
-                let d = HookDecision::Deny {
+                HookDecision::Deny {
                     reason: reason.clone(),
-                };
-                let o = d.to_json_output(&ctx, None);
-                (d, o)
+                }
             };
             if let Some(mut col) = debug_collector {
+                let out = dec.to_json_output(&ctx, None);
                 col.interaction = Some(InteractionTrace {
                     confirm_path: "Popup".to_string(),
                     gui_approved: Some(approved),
@@ -1056,8 +1067,8 @@ fn handle_dispatch(args: &Cli) {
                 timeout: None,
                 force_gui: None,
             };
-            let out = dec.to_json_output(&ctx, None);
             if let Some(mut col) = debug_collector {
+                let out = dec.to_json_output(&ctx, None);
                 let l = lang();
                 col.interaction = Some(InteractionTrace {
                     confirm_path: "Ask".to_string(),
@@ -1104,10 +1115,6 @@ fn handle_dispatch(args: &Cli) {
         return;
     }
 
-    // 2. Collect explicit rule paths first: the fast path needs to know
-    //    whether any rules were configured at all (cheap, no file I/O).
-    let explicit_paths = collect_target_rules(args, None);
-
     // 1. Fast path check (< 0.01ms)
     // Safe self-test invocations (`ai-hook test/bench` or sealed piped tests) are meta-safe
     // and must bypass the rule engine even if the hook command line specified `--no-fast-path`.
@@ -1127,11 +1134,14 @@ fn handle_dispatch(args: &Cli) {
     if let Some(decision) = fast_path_decision {
         // Rules exist but were skipped: say so, otherwise the bypass is
         // invisible and rules appear to "not work" for these commands.
-        if rules_configured(&explicit_paths) {
+        if !args.scripts.is_empty()
+            || !args.rule.is_empty()
+            || std::env::var_os("AI_HOOK_RULES").is_some()
+        {
             eprint_ts!("[ai-hook] {}", t(Msg::M138));
         }
-        let out = decision.to_json_output(&ctx, None);
         if let Some(mut col) = debug_collector {
+            let out = decision.to_json_output(&ctx, None);
             col.fast_path_hit = true;
             let matched = ctx
                 .cmd
@@ -1177,7 +1187,8 @@ fn handle_dispatch(args: &Cli) {
         return;
     }
 
-    // 3. Load explicit rules (no full-disk auto traversal)
+    // 2. Collect explicit rule paths and load rules (no full-disk auto traversal)
+    let explicit_paths = collect_target_rules(args, None);
     let rules = RuleLoader::load_rules(&explicit_paths);
     prof_mark!("⑤ 规则文件加载");
 
@@ -1210,8 +1221,8 @@ fn handle_dispatch(args: &Cli) {
         } else {
             HookDecision::Allow
         };
-        let out = dec.to_json_output(&ctx, None);
         if let Some(mut col) = debug_collector {
+            let out = dec.to_json_output(&ctx, None);
             let l = lang();
             col.disposition = Some(DispositionTrace {
                 engine_action: if misconfigured { "Deny" } else { "Bypass" }.to_string(),
@@ -1247,10 +1258,8 @@ fn handle_dispatch(args: &Cli) {
         return;
     }
 
-    let agent_str = ctx.platform.to_string();
     let debug_col_cell = std::rc::Rc::new(std::cell::RefCell::new(debug_collector));
     let debug_col_panic = debug_col_cell.clone();
-    let ctx_panic = ctx.clone();
 
     // 3. Evaluate rules + optional GUI inside catch_unwind: an internal panic
     //    (e.g. embedded JS runtime fault) must still yield a deny decision —
@@ -1267,8 +1276,8 @@ fn handle_dispatch(args: &Cli) {
                 let dec = HookDecision::Deny {
                     reason: reason.clone(),
                 };
-                let out = dec.to_json_output(&ctx, None);
                 if let Some(mut col) = debug_col_cell.borrow_mut().take() {
+                    let out = dec.to_json_output(&ctx, None);
                     let l = lang();
                     col.disposition = Some(DispositionTrace {
                         engine_action: "Deny".to_string(),
@@ -1290,7 +1299,7 @@ fn handle_dispatch(args: &Cli) {
                             format!("Rule engine init failed: {}, fail-closed forced block", e)
                         },
                     });
-                    col.record(&agent_str, Some(&ctx), &dec, &out, 0);
+                    col.record(&ctx.platform.to_string(), Some(&ctx), &dec, &out, 0);
                 }
                 emit(&dec, &ctx, None);
                 return;
@@ -1299,6 +1308,8 @@ fn handle_dispatch(args: &Cli) {
 
         let (decision, results) = runner.evaluate_all(&rules, &ctx, policy);
         prof_mark!("⑥ 规则执行完成");
+
+        let audit_enabled = debug_col_cell.borrow().is_some();
 
         if let Some(ref mut col) = *debug_col_cell.borrow_mut() {
             col.t_rules_done = Some(Instant::now());
@@ -1324,11 +1335,7 @@ fn handle_dispatch(args: &Cli) {
         //    gui:false → 能 ask 走 ask;不能 ask 自动拒绝(规则禁弹窗 → fail-closed)。
         let mut gui_approved = None;
         let mut auto_deny = false;
-        let mut user_action_trace = UserActionTrace {
-            action: "NotApplicable".to_string(),
-            duration_ms: None,
-            description: "无需用户物理交互".to_string(),
-        };
+        let mut user_action_trace = None;
         let mut ask_trace: Option<AskTrace> = None;
         let mut disposition_summary = String::new();
 
@@ -1361,40 +1368,18 @@ fn handle_dispatch(args: &Cli) {
             let ask_ok = ctx.can_ask() && ctx.capabilities().can_ask();
             let c_path = confirm_path(*gui, forced, ask_ok, gui_enabled, args.dry_run);
 
-            let prompt_target = ctx
-                .cmd
-                .as_deref()
-                .filter(|c| !c.is_empty())
-                .or_else(|| ctx.file.as_ref().and_then(|f| f.path.as_deref()))
-                .unwrap_or("");
-            let prompt_title = title.as_deref().unwrap_or_else(|| t(Msg::M058));
-
-            let trigger_reason = if args.force_gui || env_flag_true("AI_HOOK_FORCE_GUI") {
-                "GuiForcedByCli"
-            } else if rule_force_gui.unwrap_or(false) || *gui == Some(true) {
-                "GuiForcedByRule"
-            } else if ctx.is_yolo {
-                "GuiFallbackYolo"
-            } else if !ask_ok {
-                "GuiFallbackNoHostAsk"
-            } else if c_path == ConfirmPath::Ask {
-                "HostNativeProtocol"
-            } else {
-                "AutoDenyNoGuiAvailable"
-            };
-
             let mut dialog_dur = None;
             let mut dlg_res: Option<DialogResult> = None;
-            let prompt_action = resolve_action_description(&ctx).to_string();
-            let prompt_tool = if ctx.tool_name.is_empty() {
-                None
-            } else {
-                Some(ctx.tool_name.clone())
-            };
-            let prompt_formatted = format_ask_prompt(Some(prompt_title), reason, &ctx);
 
             match c_path {
                 ConfirmPath::Popup => {
+                    let prompt_target = ctx
+                        .cmd
+                        .as_deref()
+                        .filter(|c| !c.is_empty())
+                        .or_else(|| ctx.file.as_ref().and_then(|f| f.path.as_deref()))
+                        .unwrap_or("");
+                    let prompt_title = title.as_deref().unwrap_or_else(|| t(Msg::M058));
                     let prompt_agent = ctx.platform.to_string();
                     let t_gui = Instant::now();
                     let res = GuiDialog::confirm_detailed(
@@ -1408,137 +1393,149 @@ fn handle_dispatch(args: &Cli) {
                     dialog_dur = Some(dur);
                     gui_approved = Some(res.is_approved());
                     dlg_res = Some(res);
-
-                    user_action_trace = UserActionTrace {
-                        action: res.as_str().to_string(),
-                        duration_ms: Some(dur),
-                        description: res.description().to_string(),
-                    };
-
-                    ask_trace = Some(AskTrace {
-                        channel: "DesktopPopup".to_string(),
-                        trigger_reason: trigger_reason.to_string(),
-                        protocol_op: Some(if res.is_approved() {
-                            "allow".to_string()
-                        } else {
-                            "deny".to_string()
-                        }),
-                        title: Some(prompt_title.to_string()),
-                        reason: Some(reason.clone()),
-                        target: if prompt_target.is_empty() {
-                            None
-                        } else {
-                            Some(prompt_target.to_string())
-                        },
-                        action: Some(prompt_action.clone()),
-                        tool: prompt_tool.clone(),
-                        prompt: Some(prompt_formatted.clone()),
-                        timeout_sec: Some(timeout),
-                    });
-
-                    let l = lang();
-                    disposition_summary = if res.is_approved() {
-                        if l.is_zh() {
-                            format!(
-                                "桌面置顶弹窗确认: 用户在 {:.0}ms 内确认允许执行，操作已放行",
-                                dur
-                            )
-                        } else {
-                            format!(
-                                "Desktop popup confirmation: user approved in {:.0}ms, allowed",
-                                dur
-                            )
-                        }
-                    } else {
-                        if l.is_zh() {
-                            format!("桌面置顶弹窗确认: {}，操作已阻断", res.description())
-                        } else {
-                            format!("Desktop popup confirmation: {}, blocked", res.description())
-                        }
-                    };
                 }
-                ConfirmPath::Ask => {
-                    let l = lang();
-                    user_action_trace = UserActionTrace {
-                        action: "PendingHostPrompt".to_string(),
-                        duration_ms: None,
-                        description: if l.is_zh() {
-                            format!(
-                                "已下发原生 ask 交互指令至 {} 控制台，等待终端用户确认",
-                                ctx.platform
-                            )
-                        } else {
-                            format!(
-                                "Dispatched native ask prompt to {} console, pending user confirmation",
-                                ctx.platform
-                            )
-                        },
-                    };
-
-                    ask_trace = Some(AskTrace {
-                        channel: "HostTerminalInline".to_string(),
-                        trigger_reason: trigger_reason.to_string(),
-                        protocol_op: Some("ask".to_string()),
-                        title: Some(prompt_title.to_string()),
-                        reason: Some(reason.clone()),
-                        target: if prompt_target.is_empty() {
-                            None
-                        } else {
-                            Some(prompt_target.to_string())
-                        },
-                        action: Some(prompt_action.clone()),
-                        tool: prompt_tool.clone(),
-                        prompt: Some(prompt_formatted.clone()),
-                        timeout_sec: Some(timeout),
-                    });
-
-                    disposition_summary = if l.is_zh() {
-                        format!(
-                            "宿主终端交互确认: 已向 {} 下发原生交互询问指令，挂起等待用户决定",
-                            ctx.platform
-                        )
-                    } else {
-                        format!(
-                            "Host terminal confirmation: dispatched native ask prompt to {}, pending user decision",
-                            ctx.platform
-                        )
-                    };
-                }
+                ConfirmPath::Ask => {}
                 ConfirmPath::AutoDeny => {
                     auto_deny = true;
-                    let l = lang();
-
-                    user_action_trace = UserActionTrace {
-                        action: "NotApplicable".to_string(),
-                        duration_ms: None,
-                        description: l.pick("当前环境无可用 GUI 弹窗且宿主不支持 ask，系统自动安全拒绝", "No GUI dialog available and host does not support ask, auto-denied").to_string(),
-                    };
-
-                    ask_trace = Some(AskTrace {
-                        channel: "NoneAutoDeny".to_string(),
-                        trigger_reason: trigger_reason.to_string(),
-                        protocol_op: Some("deny".to_string()),
-                        title: Some(prompt_title.to_string()),
-                        reason: Some(reason.clone()),
-                        target: if prompt_target.is_empty() {
-                            None
-                        } else {
-                            Some(prompt_target.to_string())
-                        },
-                        action: Some(prompt_action.clone()),
-                        tool: prompt_tool.clone(),
-                        prompt: Some(prompt_formatted.clone()),
-                        timeout_sec: None,
-                    });
-
-                    disposition_summary = l.pick(
-                        "安全降级阻断: 规则要求人工确认，但当前环境无 GUI 弹窗且宿主不支持 ask，已自动安全阻断",
-                        "Security fallback block: confirmation required but no dialog or host ask available, auto-denied",
-                    ).to_string();
                 }
             }
 
             if let Some(ref mut col) = *debug_col_cell.borrow_mut() {
+                let prompt_target = ctx
+                    .cmd
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| ctx.file.as_ref().and_then(|f| f.path.as_deref()))
+                    .unwrap_or("");
+                let prompt_title = title.as_deref().unwrap_or_else(|| t(Msg::M058));
+                let trigger_reason = if args.force_gui || env_flag_true("AI_HOOK_FORCE_GUI") {
+                    "GuiForcedByCli"
+                } else if rule_force_gui.unwrap_or(false) || *gui == Some(true) {
+                    "GuiForcedByRule"
+                } else if ctx.is_yolo {
+                    "GuiFallbackYolo"
+                } else if !ask_ok {
+                    "GuiFallbackNoHostAsk"
+                } else if c_path == ConfirmPath::Ask {
+                    "HostNativeProtocol"
+                } else {
+                    "AutoDenyNoGuiAvailable"
+                };
+                let prompt_action = resolve_action_description(&ctx).to_string();
+                let prompt_tool = if ctx.tool_name.is_empty() {
+                    None
+                } else {
+                    Some(ctx.tool_name.clone())
+                };
+                let prompt_formatted = format_ask_prompt(Some(prompt_title), reason, &ctx);
+                let l = lang();
+
+                let (channel, protocol_op, ask_timeout) = match c_path {
+                    ConfirmPath::Popup => (
+                        "DesktopPopup",
+                        if dlg_res.is_some_and(|r| r.is_approved()) {
+                            "allow"
+                        } else {
+                            "deny"
+                        },
+                        Some(timeout),
+                    ),
+                    ConfirmPath::Ask => ("HostTerminalInline", "ask", Some(timeout)),
+                    ConfirmPath::AutoDeny => ("NoneAutoDeny", "deny", None),
+                };
+
+                ask_trace = Some(AskTrace {
+                    channel: channel.to_string(),
+                    trigger_reason: trigger_reason.to_string(),
+                    protocol_op: Some(protocol_op.to_string()),
+                    title: Some(prompt_title.to_string()),
+                    reason: Some(reason.clone()),
+                    target: if prompt_target.is_empty() {
+                        None
+                    } else {
+                        Some(prompt_target.to_string())
+                    },
+                    action: Some(prompt_action),
+                    tool: prompt_tool,
+                    prompt: Some(prompt_formatted),
+                    timeout_sec: ask_timeout,
+                });
+
+                match c_path {
+                    ConfirmPath::Popup => {
+                        let res = dlg_res.expect("popup always records dialog result");
+                        let dur = dialog_dur.unwrap_or(0.0);
+                        user_action_trace = Some(UserActionTrace {
+                            action: res.as_str().to_string(),
+                            duration_ms: Some(dur),
+                            description: res.description().to_string(),
+                        });
+                        disposition_summary = if res.is_approved() {
+                            if l.is_zh() {
+                                format!(
+                                    "桌面置顶弹窗确认: 用户在 {:.0}ms 内确认允许执行，操作已放行",
+                                    dur
+                                )
+                            } else {
+                                format!(
+                                    "Desktop popup confirmation: user approved in {:.0}ms, allowed",
+                                    dur
+                                )
+                            }
+                        } else if l.is_zh() {
+                            format!("桌面置顶弹窗确认: {}，操作已阻断", res.description())
+                        } else {
+                            format!("Desktop popup confirmation: {}, blocked", res.description())
+                        };
+                    }
+                    ConfirmPath::Ask => {
+                        user_action_trace = Some(UserActionTrace {
+                            action: "PendingHostPrompt".to_string(),
+                            duration_ms: None,
+                            description: if l.is_zh() {
+                                format!(
+                                    "已下发原生 ask 交互指令至 {} 控制台，等待终端用户确认",
+                                    ctx.platform
+                                )
+                            } else {
+                                format!(
+                                    "Dispatched native ask prompt to {} console, pending user confirmation",
+                                    ctx.platform
+                                )
+                            },
+                        });
+                        disposition_summary = if l.is_zh() {
+                            format!(
+                                "宿主终端交互确认: 已向 {} 下发原生交互询问指令，挂起等待用户决定",
+                                ctx.platform
+                            )
+                        } else {
+                            format!(
+                                "Host terminal confirmation: dispatched native ask prompt to {}, pending user decision",
+                                ctx.platform
+                            )
+                        };
+                    }
+                    ConfirmPath::AutoDeny => {
+                        user_action_trace = Some(UserActionTrace {
+                            action: "NotApplicable".to_string(),
+                            duration_ms: None,
+                            description: l
+                                .pick(
+                                    "当前环境无可用 GUI 弹窗且宿主不支持 ask，系统自动安全拒绝",
+                                    "No GUI dialog available and host does not support ask, auto-denied",
+                                )
+                                .to_string(),
+                        });
+                        disposition_summary = l
+                            .pick(
+                                "安全降级阻断: 规则要求人工确认，但当前环境无 GUI 弹窗且宿主不支持 ask，已自动安全阻断",
+                                "Security fallback block: confirmation required but no dialog or host ask available, auto-denied",
+                            )
+                            .to_string();
+                    }
+                }
+
                 col.interaction = Some(InteractionTrace {
                     confirm_path: match c_path {
                         ConfirmPath::Popup => "Popup".to_string(),
@@ -1556,7 +1553,7 @@ fn handle_dispatch(args: &Cli) {
                     }),
                 });
             }
-        } else {
+        } else if audit_enabled {
             // Non-Confirm branch: Allow, Deny, Modify, KeepGoing
             let hit_rule = debug_col_cell
                 .borrow()
@@ -1575,7 +1572,7 @@ fn handle_dispatch(args: &Cli) {
                             hit_rule, reason
                         )
                     };
-                    user_action_trace = UserActionTrace {
+                    user_action_trace = Some(UserActionTrace {
                         action: "NotApplicable".to_string(),
                         duration_ms: None,
                         description: l
@@ -1584,7 +1581,7 @@ fn handle_dispatch(args: &Cli) {
                                 "Triggered hard rule block, no user interaction required",
                             )
                             .to_string(),
-                    };
+                    });
                     ask_trace = Some(AskTrace {
                         channel: "NoneHardDeny".to_string(),
                         trigger_reason: "RuleDecision".to_string(),
@@ -1612,7 +1609,7 @@ fn handle_dispatch(args: &Cli) {
                             "All rules passed, silently allowed",
                         )
                         .to_string();
-                    user_action_trace = UserActionTrace {
+                    user_action_trace = Some(UserActionTrace {
                         action: "NotApplicable".to_string(),
                         duration_ms: None,
                         description: l
@@ -1621,7 +1618,7 @@ fn handle_dispatch(args: &Cli) {
                                 "Rule safety check passed, allowed directly",
                             )
                             .to_string(),
-                    };
+                    });
                 }
                 HookDecision::Modify(_) => {
                     disposition_summary = l
@@ -1630,7 +1627,7 @@ fn handle_dispatch(args: &Cli) {
                             "Rule modified input arguments or injected prompt",
                         )
                         .to_string();
-                    user_action_trace = UserActionTrace {
+                    user_action_trace = Some(UserActionTrace {
                         action: "NotApplicable".to_string(),
                         duration_ms: None,
                         description: l
@@ -1639,7 +1636,7 @@ fn handle_dispatch(args: &Cli) {
                                 "Rule rewritten arguments, no user interaction required",
                             )
                             .to_string(),
-                    };
+                    });
                 }
                 HookDecision::KeepGoing { .. } => {
                     disposition_summary = l
@@ -1666,41 +1663,42 @@ fn handle_dispatch(args: &Cli) {
             decision
         };
 
-        let out = decision.to_json_output(&ctx, gui_approved);
-
-        let final_effect = match &decision {
-            HookDecision::Allow => "Allowed",
-            HookDecision::Deny { .. } => "Blocked",
-            HookDecision::Confirm { .. } => {
-                if gui_approved == Some(true) {
-                    "Allowed"
-                } else if gui_approved == Some(false) || auto_deny {
-                    "Blocked"
-                } else {
-                    "Asked"
-                }
-            }
-            HookDecision::Modify(_) => "Mutated",
-            HookDecision::KeepGoing { .. } => "Allowed",
-        };
-
-        let engine_action = match &decision {
-            HookDecision::Allow => "Allow",
-            HookDecision::Deny { .. } => "Deny",
-            HookDecision::Confirm { .. } => "Confirm",
-            HookDecision::Modify(_) => "Modify",
-            HookDecision::KeepGoing { .. } => "KeepGoing",
-        };
-
         if let Some(mut col) = debug_col_cell.borrow_mut().take() {
+            let out = decision.to_json_output(&ctx, gui_approved);
+            let final_effect = match &decision {
+                HookDecision::Allow => "Allowed",
+                HookDecision::Deny { .. } => "Blocked",
+                HookDecision::Confirm { .. } => {
+                    if gui_approved == Some(true) {
+                        "Allowed"
+                    } else if gui_approved == Some(false) || auto_deny {
+                        "Blocked"
+                    } else {
+                        "Asked"
+                    }
+                }
+                HookDecision::Modify(_) => "Mutated",
+                HookDecision::KeepGoing { .. } => "Allowed",
+            };
+            let engine_action = match &decision {
+                HookDecision::Allow => "Allow",
+                HookDecision::Deny { .. } => "Deny",
+                HookDecision::Confirm { .. } => "Confirm",
+                HookDecision::Modify(_) => "Modify",
+                HookDecision::KeepGoing { .. } => "KeepGoing",
+            };
             col.disposition = Some(DispositionTrace {
                 engine_action: engine_action.to_string(),
                 final_effect: final_effect.to_string(),
                 ask: ask_trace,
-                user: user_action_trace,
+                user: user_action_trace.unwrap_or_else(|| UserActionTrace {
+                    action: "NotApplicable".to_string(),
+                    duration_ms: None,
+                    description: "无需用户物理交互".to_string(),
+                }),
                 summary: disposition_summary,
             });
-            col.record(&agent_str, Some(&ctx), &decision, &out, 0);
+            col.record(&ctx.platform.to_string(), Some(&ctx), &decision, &out, 0);
         }
         emit(&decision, &ctx, gui_approved);
     }));
@@ -1712,8 +1710,8 @@ fn handle_dispatch(args: &Cli) {
         let dec = HookDecision::Deny {
             reason: reason.clone(),
         };
-        let out = dec.to_json_output(&ctx_panic, None);
         if let Some(mut col) = debug_col_panic.borrow_mut().take() {
+            let out = dec.to_json_output(&ctx, None);
             col.disposition = Some(DispositionTrace {
                 engine_action: "Deny".to_string(),
                 final_effect: "Blocked".to_string(),
@@ -1737,9 +1735,9 @@ fn handle_dispatch(args: &Cli) {
                     }
                 },
             });
-            col.record(&agent_str, Some(&ctx_panic), &dec, &out, 0);
+            col.record(&ctx.platform.to_string(), Some(&ctx), &dec, &out, 0);
         }
-        emit(&dec, &ctx_panic, None);
+        emit(&dec, &ctx, None);
     }
 }
 
@@ -2380,6 +2378,12 @@ fn handle_logs(source: &str, tail: usize, level: Option<&str>, agent: Option<&st
 }
 
 fn handle_clean(max_files: Option<usize>, dry_run: bool) {
+    if !dry_run
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        ai_hook::update::clean_old_temp_files(parent);
+    }
     let limit = max_files.unwrap_or_else(ai_hook::engine::debug::resolve_max_log_files);
 
     let Some(logs_dir) = ai_hook::paths::log_dir() else {
@@ -2581,5 +2585,8 @@ mod tests {
         assert!(parse_simple_args(&os(&["--rule-timeout"])).is_none());
         assert!(parse_simple_args(&os(&["--rule-timeout", "abc"])).is_none());
         assert!(parse_simple_args(&os(&["-x"])).is_none());
+        assert!(parse_simple_args(&os(&["bogus-command"])).is_none());
+        assert!(!is_likely_script_or_path("bogus-command"));
+        assert!(is_likely_script_or_path("RULE.JS"));
     }
 }
