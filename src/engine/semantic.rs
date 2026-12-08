@@ -503,11 +503,7 @@ pub fn is_single_sql_read_only(stmt: &str) -> bool {
     }
 
     let upper = cleaned.to_ascii_uppercase();
-    if upper.contains("INTO OUTFILE") || upper.contains("INTO DUMPFILE") {
-        return false;
-    }
-
-    true
+    !(upper.contains("INTO OUTFILE") || upper.contains("INTO DUMPFILE"))
 }
 
 /// Check if an entire SQL payload is strictly read-only.
