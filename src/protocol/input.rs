@@ -356,8 +356,10 @@ fn detect_cc_family(val: &serde_json::Value, _raw_json: &str) -> Platform {
     if val.get("hook_event_name").is_some() && val.get("timestamp").is_some() {
         return Platform::Gemini;
     }
-    // OpenCode has no process hook protocol of its own; the community bridge
-    // (opencode-claude-hooks) forwards Claude Code envelopes and marks them.
+    // OpenCode V2 (agents-bridge) marks its hook invocations via OPENCODE_COMPAT=1.
+    // Note: do NOT sniff ambient `OPENCODE=1`, because OpenCode sets `OPENCODE=1`
+    // in every child terminal shell (which would misclassify Claude Code / Codex
+    // or tests launched inside an OpenCode terminal as OpenCode).
     if env_flag_true("OPENCODE_COMPAT") {
         return Platform::OpenCode;
     }
@@ -557,6 +559,8 @@ fn extract_patch_targets(patch: &str) -> Vec<(String, FileAction)> {
         let (raw_target, action) = if let Some(rest) = t.strip_prefix("*** Update File:") {
             (rest.trim(), FileAction::Edit)
         } else if let Some(rest) = t.strip_prefix("*** Add File:") {
+            (rest.trim(), FileAction::Write)
+        } else if let Some(rest) = t.strip_prefix("*** Move to:") {
             (rest.trim(), FileAction::Write)
         } else if let Some(rest) = t.strip_prefix("*** Delete File:") {
             (rest.trim(), FileAction::Delete)
@@ -790,12 +794,11 @@ fn normalize_semantics(
         "directory_path",
     ];
 
-    // Codex `apply_patch` carries its targets inside the patch text
-    // ("*** Update File: path") instead of a path argument. Extracting the
-    // first target here is what keeps `ctx.file.path` meaningful for it —
-    // otherwise every rule that guards file writes has to regex the raw
-    // payload itself.
-    if lower == "apply_patch"
+    // Codex `apply_patch` & OpenCode V2 `patch` carry their targets inside the
+    // patch text ("*** Update/Add/Delete File:" & "*** Move to:") instead of a
+    // path argument. Extract all targets into `paths` (preserving first target's
+    // path and action for cross-host contract stability).
+    if (lower == "apply_patch" || lower == "patch")
         && let Some(patch) = get_str(args, &["patchText", "patch_text", "patch", "command"])
     {
         let targets = extract_patch_targets(patch);
@@ -835,6 +838,7 @@ fn normalize_semantics(
         | "editnotebook"
         | "edit_notebook"
         | "apply_patch"
+        | "patch"
         | "replace"
         | "replace_file_content"
         | "multi_replace_file_content"

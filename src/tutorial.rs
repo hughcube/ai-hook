@@ -250,24 +250,23 @@ fn chinese_tutorial_body() -> String {
                                                           同上
   gemini         ✗ 协议无 ask        ✗                    顶层 {decision, reason}
   antigravity    ✓ force_ask         ✗(bypass 不弹,走 GUI) 顶层 {decision, reason}
-  opencode       ✗ 桥未实现 ask      ✗                    见下方 opencode 专节
+  opencode       ✗ 走 GUI 弹窗       ✗                    hookSpecificOutput / 顶层 block(V2)
   generic        ✗ 无 ask 协议       ✗                    hookSpecificOutput 形态(尽力)
   confirm 通道选择(gui 三态 × can_ask):
   · 缺省(不配置):can_ask 宿主直接走协议 ask;不能 ask 的宿主 GUI 可用则
     弹窗兜底,不可用(CI/--no-gui/测试)自动拒绝;
 
-  ── opencode(桥)专节:能力比其它宿主窄很多 ─────────────────────
-  opencode 没有进程外 hook 协议,ai-hook 经社区桥 opencode-claude-hooks 接入
-  (桥会设 OPENCODE_COMPAT=1 以便识别)。按桥的实现(src/executor.ts 只认
-  exitCode === 2;src/index.ts 的 tool.execute.before 只判 result.blocked,
-  permission.ask 只读 permissionDecision),实际可用通道只有:
-    · PreToolUse 阻断 → ai-hook 用**退出码 2** 表达,原因写 stderr
-      (桥:blockReason = output.stopReason ?? stderr);
-    · PreToolUse 改参 → hookSpecificOutput.updatedInput;
-    · PermissionRequest → permissionDecision: allow/deny(不是 decision.behavior)。
-  桥未接线 Stop / UserPromptSubmit,且丢弃 tool.execute.after 的全部输出,
-  故这些事件在 opencode 上不可决策(能力矩阵为 NONE),ask 亦不可用 ——
-  规则写 confirm 时会降级为 GUI 弹窗或 fail-closed 拒绝,不会静默放行。
+  ── opencode V2(agents-bridge)专节 ───────────────────────────
+  OpenCode V2 通过进程内插件 `agents-bridge` 异步调用本机 `ai-hook`
+  （设 OPENCODE_COMPAT=1 识别为 platform:"opencode"）。
+  支持完整的 JSON 协议通道：
+    · PreToolUse → permissionDecision: deny + updatedInput + additionalContext；
+    · PostToolUse → decision: block + additionalContext + updatedToolOutput；
+    · UserPromptSubmit → decision: block + additionalContext；
+    · PermissionRequest → permissionDecision: allow/deny。
+  因 OpenCode V2 共享后台服务无法感知客户端是否带 --dangerously-skip-permissions，
+  协议 ask 保持关闭：confirm 决策默认走 ai-hook 原生 GUI 弹窗（无头/CI 下 fail-closed）。
+  原生支持 V2 工具名 shell / patch（含 *** Move to:）/ subagent。
   · gui:true / forceGui:true:全宿主强制弹窗(穿透 --no-gui);
   · gui:false:can_ask 宿主走 ask;不能 ask 宿主直接拒绝(禁弹窗 fail-closed)。
 
@@ -647,29 +646,26 @@ V. Host decision matrix (can_ask × mode; output is mapped automatically)
   gemini         ✗ no ask in protocol ✗                      top-level {decision, reason}
   antigravity    ✓ force_ask        ✗ (bypass: no prompt,
                                     GUI fallback)          top-level {decision, reason}
-  opencode       ✗ bridge has no ask ✗                       see the opencode section below
+  opencode       ✗ GUI fallback      ✗                       hookSpecificOutput / top-level block (V2)
   generic        ✗ no ask protocol ✗                         hookSpecificOutput shape
   Confirm channel selection (gui tri-state × can_ask):
   · unset: can-ask hosts get the protocol ask directly; hosts that cannot
     ask fall back to the GUI dialog when available, or auto-deny when it is
     not (CI / --no-gui / tests);
 
-  ── opencode (bridge): a much narrower surface ─────────────────
-  opencode has no out-of-process hook protocol; ai-hook reaches it through the
-  community bridge `opencode-claude-hooks` (it sets `OPENCODE_COMPAT=1` so the
-  payload can be recognised). Per the bridge implementation (`src/executor.ts`
-  only treats `exitCode === 2` as a block; `src/index.ts` checks just
-  `result.blocked` in `tool.execute.before` and reads only `permissionDecision`
-  in `permission.ask`), the channels that actually work are:
-    · PreToolUse deny → ai-hook exits **2** with the reason on stderr
-      (the bridge uses `output.stopReason ?? stderr` as the block reason);
-    · PreToolUse rewrite → `hookSpecificOutput.updatedInput`;
-    · PermissionRequest → `permissionDecision: allow/deny`
-      (not `decision.behavior`).
-  The bridge wires neither `Stop` nor `UserPromptSubmit` and discards
-  everything a `tool.execute.after` hook returns, so those events carry no
-  capability on opencode and `ask` is unavailable — a `confirm` degrades to the
-  GUI dialog or a fail-closed deny, never a silent allow.
+  ── opencode V2 (agents-bridge) ────────────────────────────────
+  OpenCode V2 invokes `ai-hook` via its `agents-bridge` server plugin (setting
+  OPENCODE_COMPAT=1 so platform is classified as "opencode").
+  Full JSON protocol channels are supported:
+    · PreToolUse → `permissionDecision: "deny"` + `updatedInput` + `additionalContext`;
+    · PostToolUse → `decision: "block"` + `additionalContext` + `updatedToolOutput`;
+    · UserPromptSubmit → `decision: "block"` + `additionalContext`;
+    · PermissionRequest → `permissionDecision: allow/deny`.
+  Because the shared OpenCode V2 background service cannot detect client-side
+  `--dangerously-skip-permissions`, protocol `ask` stays disabled: `confirm`
+  routes through the native GUI dialog (or fail-closed deny when headless).
+  V2 tool names `shell`, `patch` (including `*** Move to:`), and `subagent`
+  are natively normalized.
   · gui:true / forceGui:true: force the dialog on every host (pierces --no-gui);
   · gui:false: can-ask hosts get ask; hosts that cannot ask are denied
     (no dialog, fail-closed).

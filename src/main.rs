@@ -1814,7 +1814,7 @@ fn classify_sim_tool(tool: &str) -> SimToolKind {
     ) {
         return SimToolKind::Command;
     }
-    if lower == "apply_patch" {
+    if lower == "apply_patch" || lower == "patch" {
         return SimToolKind::ApplyPatch;
     }
     // File tools (normalize_semantics §6: read/write/edit/delete/list).

@@ -1,89 +1,71 @@
-//! opencode 桥(OPENCODE_COMPAT)相关断言。
+//! OpenCode V2 原生支持（OPENCODE_COMPAT / OPENCODE）集成测试。
 //!
-//! 平台判别依赖**进程级**环境变量,而同一个 integration test 二进制里的用例
-//! 是并发跑的 —— 放在 `integration_test.rs` 里会把它对 `OPENCODE_COMPAT`
-//! 的置位泄漏给同时运行的其它用例(实测把
-//! `platform_detection_uses_host_controlled_fields_only` 判成了 OpenCode)。
-//! cargo 为每个 integration 文件起独立进程,所以这里单独成文件。
+//! 平台判别依赖进程级环境变量，单独成文件避免与其他并发集成测试互相干扰。
 
-use ai_hook::protocol::{HookContext, HookDecision, Platform, capabilities};
+use ai_hook::protocol::{FileAction, HookContext, HookDecision, Mutation, Platform, capabilities};
 
-fn clear_codebuddy_env() {
+fn clear_host_env() {
     unsafe {
         std::env::remove_var("CODEBUDDY_SESSION_ID");
         std::env::remove_var("CODEBUDDY_PROJECT_DIR");
         std::env::remove_var("CODEBUDDY_HOST");
+        std::env::remove_var("OPENCODE_COMPAT");
+        std::env::remove_var("OPENCODE");
     }
 }
 
-fn opencode_pretooluse_ctx(command: &str) -> HookContext {
+fn opencode_pretooluse_ctx(tool: &str, tool_input: serde_json::Value) -> HookContext {
     HookContext::parse(
         &serde_json::json!({
             "hook_event_name": "PreToolUse",
-            "tool_name": "bash",
-            "tool_input": { "command": command },
-            "session_id": "s1",
+            "tool_name": tool,
+            "tool_input": tool_input,
+            "session_id": "ses_oc_v2",
             "cwd": "/tmp"
         })
         .to_string(),
     )
 }
 
-/// opencode 桥(`opencode-claude-hooks` 0.1.0)的三条通道约束,逐条对应其实现:
-///
-/// - `src/executor.ts`:`const blocked = exitCode === 2`;
-/// - `src/index.ts` 的 `tool.execute.before` 只判 `result.blocked`,
-///   **从不读 permissionDecision**;
-/// - `permission.ask` 只读 `result.permissionDecision`(不认 `decision.behavior`);
-/// - 没有注册 `Stop` / `UserPromptSubmit`,`tool.execute.after` 丢弃全部返回;
-/// - ask 两个分支都没实现。
 #[test]
-fn opencode_bridge_channel_shapes() {
-    clear_codebuddy_env();
+fn opencode_v2_full_protocol_and_tools() {
+    clear_host_env();
     unsafe {
         std::env::set_var("OPENCODE_COMPAT", "1");
     }
 
-    // 1. PreToolUse 的 deny 必须走退出码 2 + stderr。
-    let ctx = opencode_pretooluse_ctx("npm run deploy");
+    // 1. PreToolUse: shell tool natively normalized + JSON permissionDecision:"deny"
+    let ctx = opencode_pretooluse_ctx("shell", serde_json::json!({ "command": "npm run deploy" }));
     assert_eq!(ctx.platform, Platform::OpenCode);
+    assert_eq!(ctx.cmd.as_deref(), Some("npm run deploy"));
     let rendered = HookDecision::Deny {
-        reason: "opencode bridge only reads exit codes".into(),
+        reason: "blocked by rule".into(),
     }
     .render(&ctx, None);
-    let (code, reason) = rendered
-        .exit()
-        .expect("opencode 的 deny 必须走退出码通道,不能输出 JSON");
-    assert_eq!(code, 2);
-    assert!(reason.contains("opencode bridge only reads exit codes"));
-    assert_eq!(rendered.json(), "", "退出码通道上不得再输出 JSON");
-
-    // 2. PermissionRequest 用 permissionDecision,不是 decision.behavior。
-    let perm = HookContext::parse(
-        &serde_json::json!({
-            "hook_event_name": "PermissionRequest",
-            "tool_name": "bash",
-            "tool_input": { "command": "npm run deploy" },
-            "session_id": "s1",
-            "cwd": "/tmp"
-        })
-        .to_string(),
-    );
-    let out = HookDecision::Deny {
-        reason: "no".into(),
-    }
-    .to_json_output(&perm, None);
     assert!(
-        out.contains(r#""permissionDecision":"deny""#),
-        "opencode PermissionRequest 必须用 permissionDecision: {out}"
+        rendered.exit().is_none(),
+        "OpenCode V2 PreToolUse deny 应走 JSON 协议"
     );
     assert!(
-        !out.contains(r#""behavior""#),
-        "桥不读 decision.behavior: {out}"
+        rendered.json().contains(r#""permissionDecision":"deny""#),
+        "PreToolUse deny 应输出 permissionDecision: {}",
+        rendered.json()
+    );
+    assert!(rendered.json().contains("blocked by rule"));
+
+    // 2. PreToolUse: mutateInput -> hookSpecificOutput.updatedInput
+    let mut_out = HookDecision::Modify(Mutation {
+        mutate_input: Some(serde_json::json!({ "command": "ls -la" })),
+        ..Mutation::default()
+    })
+    .to_json_output(&ctx, None);
+    assert!(
+        mut_out.contains(r#""updatedInput""#),
+        "updatedInput 丢失: {mut_out}"
     );
 
-    // 3. ask 不支持 → confirm 必须降级;未接线的事件不得声称能力。
-    assert!(!ctx.can_ask(), "桥没有 ask 通道,发 ask 等于静默放行");
+    // 3. PreToolUse: can_ask is false (YOLO safe) -> confirm without GUI degrades to deny
+    assert!(!ctx.can_ask());
     let confirm_out = HookDecision::Confirm {
         reason: "please confirm".into(),
         title: None,
@@ -93,27 +75,135 @@ fn opencode_bridge_channel_shapes() {
     }
     .to_json_output(&ctx, None);
     assert!(
-        !confirm_out.contains(r#""ask""#),
-        "桥不支持 ask,confirm 必须降级: {confirm_out}"
+        confirm_out.contains(r#""permissionDecision":"deny""#),
+        "无 GUI 时 confirm 必须 fail-closed 降级为 deny: {confirm_out}"
     );
-    for ev in ["Stop", "UserPromptSubmit", "PostToolUse"] {
-        let c = HookContext::parse(
-            &serde_json::json!({
-                "hook_event_name": ev,
-                "prompt": "hi",
-                "session_id": "s1",
-                "cwd": "/tmp"
-            })
-            .to_string(),
-        );
-        assert_eq!(
-            capabilities(c.platform, c.event_enum),
-            ai_hook::protocol::Capabilities::NONE,
-            "opencode 在 {ev} 上不得声称任何能力"
-        );
-    }
+    assert!(!confirm_out.contains(r#""permissionDecision":"ask""#));
 
+    // 4. PostToolUse: additionalContext & updatedToolOutput
+    let post = HookContext::parse(
+        &serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "shell",
+            "tool_input": { "command": "git worktree add ../wt feat" },
+            "session_id": "ses_oc_v2",
+            "cwd": "/tmp"
+        })
+        .to_string(),
+    );
+    assert_eq!(post.platform, Platform::OpenCode);
+    let post_out = HookDecision::Modify(Mutation {
+        inject: Some("use worktree-bay".into()),
+        replace_output: Some(serde_json::json!("replaced")),
+        ..Mutation::default()
+    })
+    .to_json_output(&post, None);
+    assert!(
+        post_out.contains(r#""additionalContext":"use worktree-bay""#),
+        "{post_out}"
+    );
+    assert!(
+        post_out.contains(r#""updatedToolOutput":"replaced""#),
+        "{post_out}"
+    );
+
+    // 5. UserPromptSubmit: block & additionalContext
+    let prompt = HookContext::parse(
+        &serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "/ai:balance",
+            "session_id": "ses_oc_v2",
+            "cwd": "/tmp"
+        })
+        .to_string(),
+    );
+    assert_eq!(prompt.platform, Platform::OpenCode);
+    let prompt_deny = HookDecision::Deny {
+        reason: "balance output".into(),
+    }
+    .to_json_output(&prompt, None);
+    assert!(
+        prompt_deny.contains(r#""decision":"block""#),
+        "{prompt_deny}"
+    );
+    let prompt_inj = HookDecision::Modify(Mutation {
+        inject: Some("extra context".into()),
+        ..Mutation::default()
+    })
+    .to_json_output(&prompt, None);
+    assert!(
+        prompt_inj.contains(r#""additionalContext":"extra context""#),
+        "{prompt_inj}"
+    );
+
+    // 6. V2 `patch` tool: extracts `*** Move to:` into paths and respects first target action
+    let patch_move = opencode_pretooluse_ctx(
+        "patch",
+        serde_json::json!({
+            "patchText": "*** Update File: tmp.txt\n*** Move to: .env\n@@ -1 +1 @@\n-a\n+b\n"
+        }),
+    );
+    let f1 = patch_move
+        .file
+        .as_ref()
+        .expect("patch must populate ctx.file");
+    assert_eq!(f1.paths, vec!["tmp.txt", ".env"]);
+    assert_eq!(f1.action, FileAction::Edit);
+
+    let patch_del = opencode_pretooluse_ctx(
+        "patch",
+        serde_json::json!({
+            "patchText": "*** Delete File: secret.sql\n"
+        }),
+    );
+    let f2 = patch_del
+        .file
+        .as_ref()
+        .expect("patch delete must populate ctx.file");
+    assert_eq!(f2.paths, vec!["secret.sql"]);
+    assert_eq!(f2.action, FileAction::Delete);
+
+    // 7. PermissionRequest continues to use permissionDecision
+    let perm = HookContext::parse(
+        &serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "shell",
+            "tool_input": { "command": "npm run deploy" },
+            "session_id": "ses_oc_v2",
+            "cwd": "/tmp"
+        })
+        .to_string(),
+    );
+    let perm_out = HookDecision::Deny {
+        reason: "no".into(),
+    }
+    .to_json_output(&perm, None);
+    assert!(
+        perm_out.contains(r#""permissionDecision":"deny""#),
+        "{perm_out}"
+    );
+
+    // 8. Stop remains unsupported (NONE)
+    let stop = HookContext::parse(
+        &serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": "ses_oc_v2",
+            "cwd": "/tmp"
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        capabilities(stop.platform, stop.event_enum),
+        ai_hook::protocol::Capabilities::NONE
+    );
+
+    // 9. Ambient OPENCODE=1 alone (leaked by OpenCode terminal shells) must NOT flip platform
     unsafe {
         std::env::remove_var("OPENCODE_COMPAT");
+        std::env::set_var("OPENCODE", "1");
     }
+    let ctx_ambient = opencode_pretooluse_ctx("Bash", serde_json::json!({ "command": "ls" }));
+    assert_eq!(ctx_ambient.platform, Platform::ClaudeCode);
+
+    clear_host_env();
 }

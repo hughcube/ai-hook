@@ -272,16 +272,15 @@ pub fn capabilities(platform: Platform, event: HookEvent) -> Capabilities {
             F::None,
         )
         .gated(),
-        // opencode 桥:README 的 Exit codes 段只定义 `2 = Block/deny`,
-        // `src/index.ts` 的 `tool.execute.before` 只判 `result.blocked`
-        // (来自 `executor.ts` 的 `exitCode === 2`),**从不读
-        // permissionDecision**;`additionalContext` 在该分支也没有被消费。
-        // 唯一被消费的 JSON 是 `updatedInput`。
+        // OpenCode V2（agents-bridge 插件直连）：完整支持 JSON 协议决策（deny /
+        // updatedInput / additionalContext）；因 V2 共享后台服务无法感知客户端是否
+        // 开启 --dangerously-skip-permissions，协议 ask 保持关闭（A::None），
+        // confirm 决策一律经 ai-hook 原生 GUI 弹窗或无头 fail-closed 拒绝，绝不失守。
         (P::OpenCode, E::PreToolUse) => Capabilities::new(
-            D::ExitCode2,
+            D::PermissionDecision,
             A::None,
-            I::None,
-            false,
+            I::AdditionalContext,
+            true,
             M::UpdatedInput,
             R::None,
             F::None,
@@ -384,17 +383,18 @@ pub fn capabilities(platform: Platform, event: HookEvent) -> Capabilities {
         // ------------------------------------------------------------------
         // Post-tool: nothing can be undone; only feedback is possible.
         // ------------------------------------------------------------------
-        (P::ClaudeCode | P::CodeBuddy | P::WorkBuddy | P::Generic, E::PostToolUse) => {
-            Capabilities::new(
-                D::TopLevelBlock,
-                A::None,
-                I::AdditionalContext,
-                true,
-                M::None,
-                R::UpdatedToolOutput,
-                F::None,
-            )
-        }
+        (
+            P::ClaudeCode | P::CodeBuddy | P::WorkBuddy | P::OpenCode | P::Generic,
+            E::PostToolUse,
+        ) => Capabilities::new(
+            D::TopLevelBlock,
+            A::None,
+            I::AdditionalContext,
+            true,
+            M::None,
+            R::UpdatedToolOutput,
+            F::None,
+        ),
         // Codex: 官方 `decision:"block"` 不撤销已执行的命令,而是
         // "replaces the tool result with that feedback";
         // `updatedToolOutput` / `updatedMCPToolOutput` 官方写明
@@ -452,16 +452,18 @@ pub fn capabilities(platform: Platform, event: HookEvent) -> Capabilities {
         // Prompt gate. 没有任何宿主的 UserPromptSubmit 提供 ask 通道,
         // confirm 一律走 ai-hook GUI(不可用则 fail-closed)。
         // ------------------------------------------------------------------
-        (P::ClaudeCode | P::Codex | P::Generic, E::UserPromptSubmit) => Capabilities::new(
-            D::TopLevelBlock,
-            A::None,
-            I::AdditionalContext,
-            true,
-            M::None,
-            R::None,
-            F::None,
-        )
-        .gated(),
+        (P::ClaudeCode | P::Codex | P::OpenCode | P::Generic, E::UserPromptSubmit) => {
+            Capabilities::new(
+                D::TopLevelBlock,
+                A::None,
+                I::AdditionalContext,
+                true,
+                M::None,
+                R::None,
+                F::None,
+            )
+            .gated()
+        }
         // CodeBuddy / WorkBuddy 官方:UserPromptSubmit 用
         // `{"continue": false, "reason": …}` 阻断(随包实现
         // `executeUserPromptSubmitHooks` 是 `!ea.allowed → throw`,
@@ -737,28 +739,31 @@ mod tests {
     }
 
     #[test]
-    fn opencode_only_has_exit_code_deny() {
-        // `src/executor.ts`: `const blocked = exitCode === 2`;
-        // `src/index.ts` 的 `tool.execute.before` 只判 `result.blocked`。
+    fn opencode_v2_native_capabilities() {
+        // OpenCode V2 (agents-bridge): PreToolUse / PostToolUse / UserPromptSubmit
+        // full JSON protocol support, with AskShape::None so confirm routes through
+        // native GUI or fail-closed deny (immune to --dangerously-skip-permissions).
         let pre = capabilities(Platform::OpenCode, HookEvent::PreToolUse);
-        assert_eq!(pre.deny, DenyShape::ExitCode2);
+        assert_eq!(pre.deny, DenyShape::PermissionDecision);
+        assert!(!pre.can_ask());
         assert_eq!(pre.mutate_input, MutateShape::UpdatedInput);
-        // permission.ask 分支读的是 permissionDecision,不是 decision.behavior。
+        assert!(pre.can_inject());
+        // PermissionRequest uses permissionDecision.
         assert_eq!(
             capabilities(Platform::OpenCode, HookEvent::PermissionRequest).deny,
             DenyShape::PermissionDecision
         );
-        // 桥没注册 Stop / UserPromptSubmit,且丢弃 tool.execute.after 的结果。
+        // PostToolUse supports additionalContext & updatedToolOutput.
+        let post = capabilities(Platform::OpenCode, HookEvent::PostToolUse);
+        assert!(post.can_inject());
+        assert_eq!(post.replace_output, ReplaceShape::UpdatedToolOutput);
+        // UserPromptSubmit supports block & additionalContext.
+        let prompt = capabilities(Platform::OpenCode, HookEvent::UserPromptSubmit);
+        assert_eq!(prompt.deny, DenyShape::TopLevelBlock);
+        assert!(prompt.can_inject());
+        // Stop remains unsupported in OpenCode V2 bridge.
         assert_eq!(
             capabilities(Platform::OpenCode, HookEvent::Stop),
-            Capabilities::NONE
-        );
-        assert_eq!(
-            capabilities(Platform::OpenCode, HookEvent::UserPromptSubmit),
-            Capabilities::NONE
-        );
-        assert_eq!(
-            capabilities(Platform::OpenCode, HookEvent::PostToolUse),
             Capabilities::NONE
         );
     }
