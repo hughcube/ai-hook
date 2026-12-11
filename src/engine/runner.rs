@@ -826,6 +826,14 @@ impl RuleRunner {
         policy: ErrorPolicy,
     ) -> (HookDecision, Vec<RuleExecutionResult>) {
         let mut results = Vec::new();
+        // A single process may evaluate several rules in one pass (the
+        // OpenCode V2 bridge aggregates every plugin's rules per tool call).
+        // Returning at the first Confirm/Modify would let an earlier,
+        // weaker rule mask a later hard Deny — e.g. a `mihomo restart` rule
+        // asking for confirmation would silently skip `protect-rm-root` for
+        // `mihomo restart && rm -rf /`. Deny therefore wins outright; the
+        // remaining outcomes are aggregated with Confirm > Modify > KeepGoing.
+        let mut deferred: Option<HookDecision> = None;
 
         for rule in rules {
             // 2026-10-14：单独捕获「某条规则执行期间的 Rust panic」并把**规则名**带出来再抛出。
@@ -865,18 +873,29 @@ impl RuleRunner {
 
             if let Some(dec) = hit {
                 match dec {
-                    HookDecision::Confirm { .. }
-                    | HookDecision::Deny { .. }
-                    | HookDecision::Modify(_)
-                    | HookDecision::KeepGoing { .. } => {
-                        return (dec, results);
+                    HookDecision::Deny { .. } => return (dec, results),
+                    HookDecision::Confirm { .. } => {
+                        // A human gate outranks a silent rewrite.
+                        if !matches!(deferred, Some(HookDecision::Confirm { .. })) {
+                            deferred = Some(dec);
+                        }
+                    }
+                    HookDecision::Modify(_) => {
+                        if deferred.is_none() {
+                            deferred = Some(dec);
+                        }
+                    }
+                    HookDecision::KeepGoing { .. } => {
+                        if deferred.is_none() {
+                            deferred = Some(dec);
+                        }
                     }
                     HookDecision::Allow => {}
                 }
             }
         }
 
-        (HookDecision::Allow, results)
+        (deferred.unwrap_or(HookDecision::Allow), results)
     }
 }
 

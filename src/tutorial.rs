@@ -250,7 +250,8 @@ fn chinese_tutorial_body() -> String {
                                                           同上
   gemini         ✗ 协议无 ask        ✗                    顶层 {decision, reason}
   antigravity    ✓ force_ask         ✗(bypass 不弹,走 GUI) 顶层 {decision, reason}
-  opencode       ✗ 走 GUI 弹窗       ✗                    hookSpecificOutput / 顶层 block(V2)
+  opencode       ✓ permissionDecision ask(桥接 permission.evaluate)；无该通道时 GUI/fail-closed
+                                                          hookSpecificOutput / 顶层 block(V2)
   generic        ✗ 无 ask 协议       ✗                    hookSpecificOutput 形态(尽力)
   confirm 通道选择(gui 三态 × can_ask):
   · 缺省(不配置):can_ask 宿主直接走协议 ask;不能 ask 的宿主 GUI 可用则
@@ -258,14 +259,14 @@ fn chinese_tutorial_body() -> String {
 
   ── opencode V2(agents-bridge)专节 ───────────────────────────
   OpenCode V2 通过进程内插件 `agents-bridge` 异步调用本机 `ai-hook`
-  （设 OPENCODE_COMPAT=1 识别为 platform:"opencode"）。
+  （始终设 OPENCODE_COMPAT=1 识别为 platform:"opencode"）。
   支持完整的 JSON 协议通道：
-    · PreToolUse → permissionDecision: deny + updatedInput；
+    · PreToolUse → permissionDecision: deny / ask + updatedInput；
     · PostToolUse → decision: block + additionalContext + updatedToolOutput；
     · UserPromptSubmit → decision: block + additionalContext；
     · PermissionRequest → permissionDecision: allow/deny。
-  因 OpenCode V2 共享后台服务无法感知客户端是否带 --dangerously-skip-permissions，
-  协议 ask 保持关闭：confirm 决策默认走 ai-hook 原生 GUI 弹窗（无头/CI 下 fail-closed）。
+  confirm 在桌面态默认走 ai-hook 原生 GUI 弹窗；confirmMode="permission" 时
+  走桥接 permission.evaluate 原生询问；无头/CI 且无询问通道时 fail-closed 拒绝。
   原生支持 V2 工具名 shell / patch（含 *** Move to:）/ subagent。
   · gui:true / forceGui:true:全宿主强制弹窗(穿透 --no-gui);
   · gui:false:can_ask 宿主走 ask;不能 ask 宿主直接拒绝(禁弹窗 fail-closed)。
@@ -294,8 +295,7 @@ fn chinese_tutorial_body() -> String {
   锚定正则(整名匹配要 ^…$);Codex 官方 "regex string"(示例锚定 ^Bash$);
   CB 正则且大小写敏感,裸 Write 是"包含"匹配(精确需 ^Write$);AGY/Gemini
   正则,"" 或 "*" 全匹配(Gemini 仅工具事件用正则);OpenCode 桥按 CC 配置
-  对**小写**工具 id 做大小写敏感锚定匹配——CC 式大写 "Bash" 不命中 opencode
-  的 bash,请用小写 matcher。
+  对工具 id 做**大小写不敏感**匹配（"Bash" 可命中 V2 的 shell/bash）。
   MCP 工具名:CC/Codex/CB 是 mcp__server__tool(双下划线;匹配整 server 必须
   mcp__server__.*),Gemini 是 mcp_server_tool(单下划线)。规则层统一经
   ctx.mcp.server / ctx.mcp.tool 读取,感知不到分隔符差异。
@@ -646,7 +646,9 @@ V. Host decision matrix (can_ask × mode; output is mapped automatically)
   gemini         ✗ no ask in protocol ✗                      top-level {decision, reason}
   antigravity    ✓ force_ask        ✗ (bypass: no prompt,
                                     GUI fallback)          top-level {decision, reason}
-  opencode       ✗ GUI fallback      ✗                       hookSpecificOutput / top-level block (V2)
+  opencode       ✓ permissionDecision ask (bridge permission.evaluate);
+                                   GUI / fail-closed when that channel is absent
+                                                          hookSpecificOutput / top-level block (V2)
   generic        ✗ no ask protocol ✗                         hookSpecificOutput shape
   Confirm channel selection (gui tri-state × can_ask):
   · unset: can-ask hosts get the protocol ask directly; hosts that cannot
@@ -654,16 +656,16 @@ V. Host decision matrix (can_ask × mode; output is mapped automatically)
     not (CI / --no-gui / tests);
 
   ── opencode V2 (agents-bridge) ────────────────────────────────
-  OpenCode V2 invokes `ai-hook` via its `agents-bridge` server plugin (setting
-  OPENCODE_COMPAT=1 so platform is classified as "opencode").
+  OpenCode V2 invokes `ai-hook` via its `agents-bridge` server plugin (always
+  setting OPENCODE_COMPAT=1 so platform is classified as "opencode").
   Full JSON protocol channels are supported:
-    · PreToolUse → `permissionDecision: "deny"` + `updatedInput`;
+    · PreToolUse → `permissionDecision: "deny" | "ask"` + `updatedInput`;
     · PostToolUse → `decision: "block"` + `additionalContext` + `updatedToolOutput`;
     · UserPromptSubmit → `decision: "block"` + `additionalContext`;
     · PermissionRequest → `permissionDecision: allow/deny`.
-  Because the shared OpenCode V2 background service cannot detect client-side
-  `--dangerously-skip-permissions`, protocol `ask` stays disabled: `confirm`
-  routes through the native GUI dialog (or fail-closed deny when headless).
+  `confirm` uses the native GUI dialog on desktop; with
+  confirmMode="permission" the bridge routes it to permission.evaluate;
+  headless/CI without an ask channel fails closed.
   V2 tool names `shell`, `patch` (including `*** Move to:`), and `subagent`
   are natively normalized.
   · gui:true / forceGui:true: force the dialog on every host (pierces --no-gui);
@@ -702,9 +704,8 @@ V. Host decision matrix (can_ask × mode; output is mapped automatically)
   string" (example anchors ^Bash$); CB is regex + case-sensitive, and a bare
   Write is a *containment* match (anchor ^Write$ for exact); AGY/Gemini use
   regex with "" or "*" matching all (Gemini regex only on tool events);
-  OpenCode's bridge matches CC configs against *lowercase* tool ids,
-  case-sensitively anchored — a CC-style "Bash" never hits opencode's bash,
-  so write lowercase matchers there.
+  OpenCode's bridge matches CC configs against tool ids **case-insensitively**,
+  so a CC-style "Bash" hits V2 shell/bash.
   MCP tool names: CC/Codex/CB use mcp__server__tool (double underscore; to
   match a whole server write mcp__server__.*), Gemini uses mcp_server_tool
   (single underscore). Rules read ctx.mcp.server / ctx.mcp.tool and never see

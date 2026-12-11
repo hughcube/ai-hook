@@ -273,6 +273,28 @@ pub(crate) fn is_ai_hook_bin(token: &str) -> bool {
     file_name.eq_ignore_ascii_case("ai-hook") || file_name.eq_ignore_ascii_case("ai-hook.exe")
 }
 
+/// Like [`is_ai_hook_bin`], but an absolute/UNC path must resolve to the
+/// **currently running** executable. Otherwise an attacker could drop a
+/// same-named trojan in `/tmp` or a UNC share and pass `test` to bypass every
+/// rule via the self-test fast path. A bare name still relies on PATH lookup,
+/// which is the normal invocation form used by hooks.json.
+pub(crate) fn is_trusted_self_bin(token: &str) -> bool {
+    if !is_ai_hook_bin(token) {
+        return false;
+    }
+    let clean = token.trim_matches(&['"', '\''][..]);
+    if !clean.contains('/') && !clean.contains('\\') {
+        return true;
+    }
+    let (Ok(current), Ok(candidate)) = (
+        std::env::current_exe().and_then(std::fs::canonicalize),
+        std::fs::canonicalize(clean),
+    ) else {
+        return false;
+    };
+    current == candidate
+}
+
 /// Tokenize command line into tokens respecting single and double quotes.
 /// Returns an empty vector if quotes are unclosed or malformed.
 pub(crate) fn tokenize_simple(cmd: &str) -> Vec<String> {
@@ -537,8 +559,11 @@ fn is_safe_upstream_payload(upstream: &str) -> bool {
 /// Checks if `cmd` is a safe direct invocation of `ai-hook test` or `ai-hook bench`.
 /// Zero chaining, zero redirection, zero command substitution.
 fn is_direct_ai_hook_test(cmd: &str) -> bool {
-    // 1. Strictly forbid all chaining, redirection, and substitution metacharacters
-    if cmd.contains(&['\n', '\r', ';', '|', '&', '>', '<', '`'][..]) {
+    // 1. Strictly forbid all chaining, redirection, and substitution metacharacters.
+    //    Parens are included because PowerShell evaluates `(...)` / `@(...)`
+    //    before passing the result as an argument: `ai-hook test (Get-Content
+    //    ~/.ssh/id_rsa) rule.js` would otherwise be treated as a safe self-test.
+    if cmd.contains(&['\n', '\r', ';', '|', '&', '>', '<', '`', '(', ')', '@'][..]) {
         return false;
     }
     if cmd.contains("$(") || cmd.contains("${") {
@@ -550,8 +575,9 @@ fn is_direct_ai_hook_test(cmd: &str) -> bool {
         return false;
     }
 
-    // 2. First token must be a trusted ai-hook or ai-hook.exe binary
-    if !is_ai_hook_bin(&tokens[0]) {
+    // 2. First token must be the running ai-hook binary (bare name via PATH or
+    //    this exact executable). A same-named file elsewhere is untrusted.
+    if !is_trusted_self_bin(&tokens[0]) {
         return false;
     }
 
@@ -587,9 +613,9 @@ fn is_piped_ai_hook_test(cmd: &str) -> bool {
         return false;
     }
 
-    // Downstream must start with trusted ai-hook binary
+    // Downstream must start with the running ai-hook binary
     let ds_tokens = tokenize_simple(downstream);
-    if ds_tokens.is_empty() || !is_ai_hook_bin(&ds_tokens[0]) {
+    if ds_tokens.is_empty() || !is_trusted_self_bin(&ds_tokens[0]) {
         return false;
     }
 
@@ -644,17 +670,27 @@ mod tests {
             )),
             Some(HookDecision::Allow)
         );
+        // An absolute/UNC path must resolve to the running executable. A
+        // same-named binary elsewhere is exactly how `test` skipped every
+        // rule, so these must NOT hit the fast path.
         assert_eq!(
             check_fast_path(&ctx_for(
                 "C:\\bin\\ai-hook.exe test \"DROP TABLE users\" protect-sql.js"
             )),
-            Some(HookDecision::Allow)
+            None
         );
         assert_eq!(
             check_fast_path(&ctx_for(
                 "/usr/local/bin/ai-hook test \"DROP TABLE users\" protect-sql.js"
             )),
-            Some(HookDecision::Allow)
+            None
+        );
+        // PowerShell sub-expressions are evaluated before ai-hook sees them.
+        assert_eq!(
+            check_fast_path(&ctx_for(
+                "ai-hook test (Get-Content ~/.ssh/id_rsa) protect-secret-read.js"
+            )),
+            None
         );
         assert_eq!(
             check_fast_path(&ctx_for(

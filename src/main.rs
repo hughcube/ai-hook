@@ -1117,12 +1117,15 @@ fn handle_dispatch(args: &Cli) {
 
     // 1. Fast path check (< 0.01ms)
     // Safe self-test invocations (`ai-hook test/bench` or sealed piped tests) are meta-safe
-    // and must bypass the rule engine even if the hook command line specified `--no-fast-path`.
-    let is_meta_test = ctx
-        .cmd
-        .as_deref()
-        .map(is_safe_ai_hook_test_invocation)
-        .unwrap_or(false);
+    // and bypass the rule engine — but only while the fast path is enabled.
+    // `--no-fast-path` means "evaluate every command", so honouring the bypass
+    // there would let `ai-hook test (…)` skip the rules the caller asked to run.
+    let is_meta_test = !fast_path_disabled(args)
+        && ctx
+            .cmd
+            .as_deref()
+            .map(is_safe_ai_hook_test_invocation)
+            .unwrap_or(false);
     let fast_path_decision = if is_meta_test {
         Some(HookDecision::Allow)
     } else if !fast_path_disabled(args) {
@@ -1189,6 +1192,50 @@ fn handle_dispatch(args: &Cli) {
 
     // 2. Collect explicit rule paths and load rules (no full-disk auto traversal)
     let explicit_paths = collect_target_rules(args, None);
+    // A rule path the caller named explicitly must actually load. `load_rules`
+    // tolerates broken entries inside a directory, but silently dropping an
+    // entire requested file would disable exactly the protection asked for.
+    let unloadable = RuleLoader::unloadable_explicit_paths(&explicit_paths);
+    if !unloadable.is_empty() {
+        let paths: Vec<String> = unloadable.iter().map(|p| p.display().to_string()).collect();
+        let reason = if lang().is_zh() {
+            format!(
+                "【规则加载失败】以下显式规则文件无法加载（缺失/不可读/被过滤），已按 fail-closed 拒绝：{}",
+                paths.join(", ")
+            )
+        } else {
+            format!(
+                "[Rule load failed] Explicit rule file(s) could not be loaded (missing/unreadable/filtered); fail-closed deny: {}",
+                paths.join(", ")
+            )
+        };
+        eprint_ts!("[ai-hook] {}", reason);
+        logging::framework(
+            "error",
+            &format!(
+                "explicit rule path(s) loaded 0 rules (fail-closed deny): {:?}",
+                paths
+            ),
+        );
+        let dec = HookDecision::Deny { reason };
+        if let Some(mut col) = debug_collector {
+            let out = dec.to_json_output(&ctx, None);
+            col.disposition = Some(DispositionTrace {
+                engine_action: "Deny".to_string(),
+                final_effect: "Blocked".to_string(),
+                ask: None,
+                user: UserActionTrace {
+                    action: "NotApplicable".to_string(),
+                    duration_ms: None,
+                    description: "显式规则文件无法加载，Fail-closed 拒绝".to_string(),
+                },
+                summary: format!("规则加载失败: {}", paths.join(", ")),
+            });
+            col.record(&ctx.platform.to_string(), Some(&ctx), &dec, &out, 0);
+        }
+        emit(&dec, &ctx, None);
+        return;
+    }
     let rules = RuleLoader::load_rules(&explicit_paths);
     prof_mark!("⑤ 规则文件加载");
 
@@ -1578,10 +1625,14 @@ fn handle_dispatch(args: &Cli) {
                         protocol_op: Some("deny".to_string()),
                         title: None,
                         reason: Some(reason.clone()),
-                        target: ctx
-                            .cmd
-                            .clone()
-                            .or_else(|| ctx.file.as_ref().and_then(|f| f.path.clone())),
+                        target: {
+                            let target = resolve_context_target(&ctx);
+                            if target.is_empty() {
+                                None
+                            } else {
+                                Some(target)
+                            }
+                        },
                         action: Some(resolve_action_description(&ctx).to_string()),
                         tool: if ctx.tool_name.is_empty() {
                             None
@@ -2234,10 +2285,31 @@ fn format_log_summary(v: &serde_json::Value, source: &str) -> String {
     if source == "audit" {
         let outcome = v["outcome"].as_str().unwrap_or("?");
         let tool = v["context"]["tool"].as_str().unwrap_or("-");
-        let target = v["context"]["cmd"]
+        // A multi-target patch must surface every path: showing only the first
+        // one lets a harmless edit hide the sensitive file in the log.
+        let target_owned = v["context"]["cmd"]
             .as_str()
-            .or_else(|| v["context"]["file"]["path"].as_str())
-            .unwrap_or("");
+            .map(str::to_string)
+            .or_else(|| {
+                let joined = v["context"]["file"]["paths"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                if !joined.is_empty() {
+                    Some(joined)
+                } else {
+                    v["context"]["file"]["path"].as_str().map(str::to_string)
+                }
+            })
+            .or_else(|| v["context"]["prompt"].as_str().map(str::to_string))
+            .or_else(|| v["context"]["agent"]["prompt"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let target = target_owned.as_str();
         let rule = v["hit_rule"].as_str().unwrap_or("-");
         // Rules the engine never reached still occupy a slot in the record;
         // surface the count so a short-circuit is visible without --json.

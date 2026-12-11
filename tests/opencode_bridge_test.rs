@@ -67,8 +67,9 @@ fn opencode_v2_full_protocol_and_tools() {
         "updatedInput 丢失: {mut_out}"
     );
 
-    // 3. PreToolUse: can_ask is false (YOLO safe) -> confirm without GUI degrades to deny
-    assert!(!ctx.can_ask());
+    // 3. PreToolUse: ask is supported by the V2 bridge (permission.evaluate);
+    //    without that channel the bridge itself rejects fail-closed.
+    assert!(ctx.can_ask());
     let confirm_out = HookDecision::Confirm {
         reason: "please confirm".into(),
         title: None,
@@ -78,10 +79,9 @@ fn opencode_v2_full_protocol_and_tools() {
     }
     .to_json_output(&ctx, None);
     assert!(
-        confirm_out.contains(r#""permissionDecision":"deny""#),
-        "无 GUI 时 confirm 必须 fail-closed 降级为 deny: {confirm_out}"
+        confirm_out.contains(r#""permissionDecision":"ask""#),
+        "OpenCode V2 confirm 应输出协议 ask: {confirm_out}"
     );
-    assert!(!confirm_out.contains(r#""permissionDecision":"ask""#));
 
     // 4. PostToolUse: additionalContext & updatedToolOutput
     let post = HookContext::parse(
@@ -152,7 +152,8 @@ fn opencode_v2_full_protocol_and_tools() {
         .as_ref()
         .expect("patch must populate ctx.file");
     assert_eq!(f1.paths, vec!["tmp.txt", ".env"]);
-    assert_eq!(f1.action, FileAction::Edit);
+    // Aggregated action is deny-biased: a Move to writes the destination.
+    assert_eq!(f1.action, FileAction::Write);
     assert_eq!(resolve_context_target(&patch_move), "tmp.txt, .env");
 
     let patch_alias = opencode_pretooluse_ctx(
@@ -190,28 +191,60 @@ fn opencode_v2_full_protocol_and_tools() {
     assert_eq!(f2.paths, vec!["secret.sql"]);
     assert_eq!(f2.action, FileAction::Delete);
 
-    // 6b. prelude splitTopCommands handles unquoted backslash escapes (echo \' ; rm -rf /)
+    // A harmless Update first must not mask a later Delete: the aggregate
+    // action is the most dangerous target (deny-biased), and every path is
+    // still exposed.
+    let patch_mixed = opencode_pretooluse_ctx(
+        "patch",
+        serde_json::json!({
+            "patchText": "*** Update File: README.md\n@@ -1 +1 @@\n-a\n+b\n*** Delete File: critical.sql\n"
+        }),
+    );
+    let fm = patch_mixed.file.as_ref().expect("mixed patch");
+    assert_eq!(fm.action, FileAction::Delete);
+    assert_eq!(fm.paths, vec!["README.md", "critical.sql"]);
+    assert_eq!(
+        resolve_context_target(&patch_mixed),
+        "README.md, critical.sql"
+    );
+
+    // 6b. prelude splitTopCommands: unquoted backslash escapes, shell
+    // comments, ANSI-C quoting, and PowerShell `\` path semantics must all
+    // expose the command after the separator.
     let runner = ai_hook::engine::RuleRunner::new().expect("runner init");
     let rule = ai_hook::engine::RuleSource {
         id: "split-escape".into(),
         path: std::path::PathBuf::from("split-escape.js"),
         code: r#"export default function(ctx) {
             const segs = aiHook.splitTopCommands(ctx.cmd);
-            return segs.length === 2 ? { deny: "SPLIT_OK:" + segs[1].trim() } : null;
+            if (segs.length < 2) return null;
+            const tail = segs[segs.length - 1].trim();
+            return tail.indexOf("rm -rf") >= 0 ? { deny: "SPLIT_OK:" + tail } : null;
         }"#
         .into(),
     };
-    let esc_ctx = opencode_pretooluse_ctx(
-        "shell",
-        serde_json::json!({ "command": r"echo \' ; rm -rf /" }),
-    );
-    let esc_res = runner.execute_rule(&rule, &esc_ctx);
-    match esc_res.decision {
-        Some(HookDecision::Deny { reason }) => {
-            assert!(reason.contains("SPLIT_OK:rm -rf /"), "{reason}")
+    let cases = [
+        r#"echo \' ; rm -rf /"#,
+        "git commit -m \"ok\" # it's fine\nrm -rf /",
+        r#"grep foo $'\'' ; rm -rf /"#,
+        "grep foo \"C:\\\" ; rm -rf /",
+        r#"grep foo C:\; rm -rf /"#,
+    ];
+    for cmd in cases {
+        let ctx = opencode_pretooluse_ctx("shell", serde_json::json!({ "command": cmd }));
+        match runner.execute_rule(&rule, &ctx).decision {
+            Some(HookDecision::Deny { reason }) => {
+                assert!(reason.contains("SPLIT_OK:rm -rf /"), "{cmd:?} -> {reason}")
+            }
+            other => panic!("{cmd:?} not split, got {other:?}"),
         }
-        other => panic!("expected Some(Deny(SPLIT_OK)), got {other:?}"),
     }
+    // A separator inside a quoted commit message must still be one segment.
+    let safe_ctx = opencode_pretooluse_ctx(
+        "shell",
+        serde_json::json!({ "command": "git commit -m \"a; rm -rf / is only text\"" }),
+    );
+    assert_eq!(runner.execute_rule(&rule, &safe_ctx).decision, None);
 
     // 7. PermissionRequest continues to use permissionDecision
     let perm = HookContext::parse(

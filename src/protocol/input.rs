@@ -806,13 +806,25 @@ fn normalize_semantics(
     {
         let targets = extract_patch_targets(patch);
         if !targets.is_empty() {
-            let (first_path, first_action) = targets[0].clone();
+            let (first_path, _) = targets[0].clone();
+            // A multi-file patch can mix a harmless edit with a delete/move.
+            // Exposing only the first action lets a rule that checks
+            // `ctx.file.action === "delete"` be bypassed by putting
+            // `*** Update File:` first, so the aggregate action is
+            // deny-biased: delete > write > edit.
+            let aggregate = if targets.iter().any(|(_, a)| *a == FileAction::Delete) {
+                FileAction::Delete
+            } else if targets.iter().any(|(_, a)| *a == FileAction::Write) {
+                FileAction::Write
+            } else {
+                FileAction::Edit
+            };
             let all_paths: Vec<String> = targets.into_iter().map(|(p, _)| p).collect();
             return Normalized {
                 file: Some(FileContext {
                     path: Some(first_path),
                     paths: all_paths,
-                    action: first_action,
+                    action: aggregate,
                 }),
                 ..Normalized::default()
             };
@@ -1507,8 +1519,11 @@ impl HookContext {
             Platform::WorkBuddy => false,
             // Codex 全模式均无协议 ask(输出 ask = 静默放行),故恒 false。
             Platform::Codex => false,
-            // 桥未实现 ask,输出会被完全忽略(fail-open)。
-            Platform::OpenCode => false,
+            // OpenCode V2 bridge consumes `permissionDecision:"ask"` and routes
+            // it to `permission.hook("evaluate")` (confirmMode="permission");
+            // with no permission channel the bridge rejects fail-closed, so a
+            // returned ask is never silently allowed.
+            Platform::OpenCode => true,
             Platform::Antigravity => !self.is_yolo,
             Platform::Gemini | Platform::Generic => false,
         }

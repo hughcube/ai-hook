@@ -92,21 +92,23 @@ impl GuiDialog {
             return false;
         }
 
-        // Check CI and test environments
-        if std::env::var("CI").is_ok() || std::env::var("HOOK_TEST_MODE").is_ok() {
+        // Check CI and test environments (truthy only: `CI=0` / `CI=false`
+        // are explicit "not CI" markers used by some local shells).
+        if crate::protocol::input::env_flag_true("CI")
+            || crate::protocol::input::env_flag_true("HOOK_TEST_MODE")
+        {
             return false;
         }
 
         // Check explicit environment disables
+        if crate::protocol::input::env_flag_true("AI_HOOK_NO_GUI")
+            || crate::protocol::input::env_flag_true("HOOK_NO_GUI")
+        {
+            return false;
+        }
         if let Ok(val) = std::env::var("AI_HOOK_GUI") {
             let v = val.trim().to_ascii_lowercase();
             if v == "0" || v == "false" || v == "no" || v == "off" {
-                return false;
-            }
-        }
-        if let Ok(val) = std::env::var("HOOK_NO_GUI") {
-            let v = val.trim();
-            if v == "1" || v.eq_ignore_ascii_case("true") {
                 return false;
             }
         }

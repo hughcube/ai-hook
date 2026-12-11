@@ -62,6 +62,27 @@ impl RuleLoader {
         files
     }
 
+    /// Explicit paths that contribute **no** rule at all.
+    ///
+    /// `load_rules` intentionally tolerates individual bad files (a broken
+    /// symlink in a shared rules directory must not take the whole gate down),
+    /// but a path the caller explicitly asked for is different: silently
+    /// dropping it disables exactly the protection that was requested. The
+    /// hook entry point must fail closed when this returns anything.
+    #[must_use]
+    pub fn unloadable_explicit_paths(explicit_paths: &[PathBuf]) -> Vec<PathBuf> {
+        explicit_paths
+            .iter()
+            .filter(|p| {
+                let mut files = Vec::new();
+                let mut seen = HashSet::new();
+                Self::collect_from_path(p, &mut files, &mut seen);
+                files.is_empty()
+            })
+            .cloned()
+            .collect()
+    }
+
     fn collect_from_path(path: &Path, files: &mut Vec<RuleSource>, seen: &mut HashSet<PathBuf>) {
         // One stat to classify the path. `exists()` followed by `is_file()`
         // / `is_dir()` would cost two, and this runs on the critical path of

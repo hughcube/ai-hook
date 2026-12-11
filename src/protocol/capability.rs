@@ -273,13 +273,14 @@ pub fn capabilities(platform: Platform, event: HookEvent) -> Capabilities {
         )
         .gated(),
         // OpenCode V2（agents-bridge 插件直连）：PreToolUse 支持 JSON 协议决策
-        // （deny / updatedInput），因 V2 `tool.hook("execute.before")` 无
-        // additionalContext/systemMessage 注入通道，I/notify 保持关闭（I::None, false）；
-        // 且因 V2 共享后台服务无法感知 --dangerously-skip-permissions，协议 ask 保持关闭
-        // （A::None），confirm 一律经 ai-hook 原生 GUI 弹窗或无头 fail-closed 拒绝。
+        // （deny / permissionDecision:"ask" / updatedInput）。因 V2
+        // `tool.hook("execute.before")` 无 additionalContext/systemMessage 注入
+        // 通道，I/notify 保持关闭。ask 由桥接层 `permission.hook("evaluate")`
+        // 转成宿主原生询问（confirmMode="permission"）；没有该通道时桥接层按
+        // fail-closed 拒绝，因此 ask 不会退化成静默放行。
         (P::OpenCode, E::PreToolUse) => Capabilities::new(
             D::PermissionDecision,
-            A::None,
+            A::PermissionAsk,
             I::None,
             false,
             M::UpdatedInput,
@@ -708,8 +709,10 @@ mod tests {
         assert!(!capabilities(Platform::WorkBuddy, HookEvent::PreToolUse).can_ask());
         // Gemini has no ask in its protocol at all.
         assert!(!capabilities(Platform::Gemini, HookEvent::BeforeTool).can_ask());
-        // The opencode bridge never implements ask in either handler.
-        assert!(!capabilities(Platform::OpenCode, HookEvent::PreToolUse).can_ask());
+        // The opencode V2 bridge consumes permissionDecision:"ask" and routes it
+        // to the host permission prompt (confirmMode="permission"); without that
+        // channel it fail-closes instead of allowing.
+        assert!(capabilities(Platform::OpenCode, HookEvent::PreToolUse).can_ask());
     }
 
     #[test]
@@ -746,7 +749,7 @@ mod tests {
         // native GUI or fail-closed deny (immune to --dangerously-skip-permissions).
         let pre = capabilities(Platform::OpenCode, HookEvent::PreToolUse);
         assert_eq!(pre.deny, DenyShape::PermissionDecision);
-        assert!(!pre.can_ask());
+        assert!(pre.can_ask());
         assert_eq!(pre.mutate_input, MutateShape::UpdatedInput);
         assert!(!pre.can_inject());
         // PermissionRequest uses permissionDecision.

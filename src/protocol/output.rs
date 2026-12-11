@@ -78,6 +78,20 @@ pub fn resolve_context_target(ctx: &HookContext) -> String {
             return p.clone();
         }
     }
+    // Delegation (subagent/task/workflow) and prompt events have no
+    // cmd/file/mcp view; without these branches the confirmation dialog and
+    // the audit trail would show an empty target.
+    if let Some(agent) = ctx.agent.as_ref() {
+        if let Some(p) = agent.prompt.as_deref().filter(|s| !s.is_empty()) {
+            return p.to_string();
+        }
+        if let Some(d) = agent.description.as_deref().filter(|s| !s.is_empty()) {
+            return d.to_string();
+        }
+    }
+    if let Some(p) = ctx.prompt.as_deref().filter(|s| !s.is_empty()) {
+        return p.to_string();
+    }
     String::new()
 }
 
@@ -218,7 +232,15 @@ fn non_empty_reason(msg: String) -> String {
 impl HookDecision {
     /// Downgrades the rule's intent against what the host can express.
     fn to_op(&self, ctx: &HookContext, caps: &Capabilities, gui_approved: Option<bool>) -> Op {
-        let target_str = resolve_context_target(ctx);
+        // A prompt event's "target" is the user's message; appending it under
+        // the `命令:` label would corrupt the deny reason. Prompt/agent
+        // targets are still used by the confirmation dialog and audit trail
+        // (`format_ask_prompt` / `resolve_context_target`).
+        let target_str = if matches!(ctx.event_enum, crate::protocol::HookEvent::UserPromptSubmit) {
+            String::new()
+        } else {
+            resolve_context_target(ctx)
+        };
         let target = if target_str.is_empty() {
             ctx_target(ctx)
         } else {

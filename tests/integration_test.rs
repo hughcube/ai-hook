@@ -490,7 +490,7 @@ fn test_context_shapes_inside_js() {
 }
 
 #[test]
-fn test_evaluate_all_short_circuits_on_first_hit_in_order() {
+fn test_evaluate_all_deny_wins_over_later_and_earlier_rules() {
     let runner = RuleRunner::new().expect("Failed to initialize runner");
     let deny = rule(
         "a-deny",
@@ -499,6 +499,10 @@ fn test_evaluate_all_short_circuits_on_first_hit_in_order() {
     let allow = rule(
         "b-allow",
         "export default function(ctx, sys) { return { allow: true }; }",
+    );
+    let confirm = rule(
+        "c-confirm",
+        "export default function(ctx, sys) { return { ask: \"sure?\" }; }",
     );
     let ctx = ctx_for("echo hi");
 
@@ -517,8 +521,11 @@ fn test_evaluate_all_short_circuits_on_first_hit_in_order() {
     assert_eq!(results.len(), 1);
 
     // Allow first: continues, then deny still wins.
-    let (dec2, results2) =
-        runner.evaluate_all(&[allow.clone(), deny], &ctx, ErrorPolicy::FailClosed);
+    let (dec2, results2) = runner.evaluate_all(
+        &[allow.clone(), deny.clone()],
+        &ctx,
+        ErrorPolicy::FailClosed,
+    );
     assert_eq!(
         dec2,
         HookDecision::Deny {
@@ -526,6 +533,27 @@ fn test_evaluate_all_short_circuits_on_first_hit_in_order() {
         }
     );
     assert_eq!(results2.len(), 2);
+
+    // Confirm first must NOT mask a later hard deny (OpenCode V2 aggregates
+    // every plugin's rules into one process, so this was a real bypass:
+    // `mihomo restart && rm -rf /` showed the mihomo prompt and skipped
+    // protect-rm-root).
+    let (dec3, results3) = runner.evaluate_all(
+        &[confirm.clone(), deny.clone()],
+        &ctx,
+        ErrorPolicy::FailClosed,
+    );
+    assert_eq!(
+        dec3,
+        HookDecision::Deny {
+            reason: "no".to_string()
+        }
+    );
+    assert_eq!(results3.len(), 2);
+
+    // Still a confirm when nothing harder fires.
+    let (dec4, _) = runner.evaluate_all(&[confirm], &ctx, ErrorPolicy::FailClosed);
+    assert!(matches!(dec4, HookDecision::Confirm { .. }));
 }
 
 #[test]
@@ -934,6 +962,34 @@ fn test_loader_directory_load_is_sorted_and_deterministic() {
     let ids = |rules: &[RuleSource]| rules.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
     assert_eq!(ids(&first), ["alpha", "mango", "zebra"]);
     assert_eq!(ids(&first), ids(&second));
+
+    std::fs::remove_dir_all(&tmp_root).ok();
+}
+
+#[test]
+fn test_loader_reports_explicit_paths_that_load_nothing() {
+    let tmp_root =
+        std::env::temp_dir().join(format!("ai-hook-loader-strict-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let good = tmp_root.join("good.js");
+    std::fs::write(&good, "export default function() { return null; }").unwrap();
+    let missing = tmp_root.join("missing.js");
+    let filtered = tmp_root.join("_private.js");
+    std::fs::write(&filtered, "export default function() { return null; }").unwrap();
+    let empty_dir = tmp_root.join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    assert!(
+        RuleLoader::unloadable_explicit_paths(std::slice::from_ref(&good)).is_empty(),
+        "a loadable rule must not be reported"
+    );
+    let bad = RuleLoader::unloadable_explicit_paths(&[
+        good.clone(),
+        missing.clone(),
+        filtered.clone(),
+        empty_dir.clone(),
+    ]);
+    assert_eq!(bad, vec![missing, filtered, empty_dir]);
 
     std::fs::remove_dir_all(&tmp_root).ok();
 }
@@ -2314,7 +2370,8 @@ fn apply_patch_target_is_extracted_from_patch_text() {
         .file
         .expect("multi apply_patch should yield a file context");
     assert_eq!(multi_file.path.as_deref(), Some("src/main.rs"));
-    assert_eq!(multi_file.action, FileAction::Edit);
+    // Aggregate action is deny-biased: the patch also deletes a file.
+    assert_eq!(multi_file.action, FileAction::Delete);
     assert_eq!(
         multi_file.paths,
         vec![
@@ -4873,7 +4930,8 @@ fn test_real_fixture_codex_apply_patch_multi_target() {
         .file
         .as_ref()
         .expect("file context expected for apply_patch");
-    assert_eq!(f.action, FileAction::Edit);
+    // Aggregate action is deny-biased: the patch also adds a new file.
+    assert_eq!(f.action, FileAction::Write);
     assert_eq!(
         f.path.as_deref(),
         Some("C:/Users/test_user/project/src/main.rs")

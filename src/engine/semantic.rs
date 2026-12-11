@@ -1390,23 +1390,72 @@ fn strip_redirections(s: &str) -> String {
 /// Split a command into compound segments separated by &&, ||, ;, |, or newlines,
 /// respecting single/double quotes, command substitutions $(...), and backticks.
 pub fn split_compound_segments(command: &str) -> Vec<String> {
+    let posix = split_compound_segments_once(command, false);
+    // `\` is an escape in POSIX shells but a literal path separator in
+    // PowerShell, so `"C:\" ; rm` ends the quote there and runs two commands.
+    // Whenever a backslash-quote pair appears, union both readings
+    // (fail-closed: extra segments can only expose more, never hide one).
+    if command.contains("\\'") || command.contains("\\\"") {
+        let ps = split_compound_segments_once(command, true);
+        // Prefer the reading with more segments: extra splits only expose more
+        // commands. Union only when both agree on the count.
+        if ps.len() > posix.len() {
+            return ps;
+        }
+        if posix.len() > ps.len() {
+            return posix;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut merged = Vec::new();
+        for seg in posix.into_iter().chain(ps) {
+            if !seg.is_empty() && seen.insert(seg.clone()) {
+                merged.push(seg);
+            }
+        }
+        merged
+    } else {
+        posix
+    }
+}
+
+fn split_compound_segments_once(command: &str, powershell: bool) -> Vec<String> {
     let mut segments = Vec::new();
     let bytes = command.as_bytes();
     let mut start = 0;
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_ansi_c = false;
     let mut escaped = false;
 
     while i < bytes.len() {
         let b = bytes[i];
+        if in_ansi_c {
+            // Bash ANSI-C quoting: `\'` is an escaped quote, not a close.
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'\'' {
+                in_ansi_c = false;
+            }
+            i += 1;
+            continue;
+        }
         if escaped {
             escaped = false;
             i += 1;
             continue;
         }
-        if b == b'\\' && !in_single {
-            escaped = true;
+        if b == b'\\' && !in_single && !powershell {
+            // Outside quotes only quote/backslash escaping is portable; a
+            // backslash before anything else (notably `C:\;`) stays literal
+            // so the separator that follows still splits.
+            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'\'' | b'"' | b'\\') {
+                escaped = true;
+                i += 1;
+                continue;
+            }
             i += 1;
             continue;
         }
@@ -1422,6 +1471,29 @@ pub fn split_compound_segments(command: &str) -> Vec<String> {
         }
 
         if !in_single && !in_double {
+            // `#` starts a comment only at a word boundary; quotes inside the
+            // comment are prose and must not open a quote state.
+            if b == b'#'
+                && (i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&'
+                    ))
+            {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+
+            // Bash ANSI-C quoting: $'...' (escapes stay active until close).
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                in_ansi_c = true;
+                i += 2;
+                continue;
+            }
+
             // Skip $( ... )
             if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
                 i += 2;

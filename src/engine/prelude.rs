@@ -24,7 +24,7 @@
 //! region keeps backslashes literal.
 
 /// JS prepended to every rule wrapper; defines the global `aiHook` namespace.
-pub const PRELUDE_JS: &str = r#"
+pub const PRELUDE_JS: &str = r##"
 // ---- ai-hook rule prelude (injected global: aiHook) ------------------------
 // Pure, stateless, I/O-free helpers for command-text analysis. Single source
 // of truth shared by every rule; never redefine these inside a rule file.
@@ -41,14 +41,53 @@ globalThis.aiHook = (function () {
     function splitTopCommands(cmd, opts) {
         if (typeof cmd !== "string") return [];
         var splitPipe = !!(opts && opts.splitPipe);
+        var posix = splitTopCommandsOnce(cmd, splitPipe, false);
+        // PowerShell treats `\` as a literal path separator, so `"C:\" ; rm`
+        // is two commands there while POSIX keeps it inside the quotes. Any
+        // backslash-quote pair is therefore ambiguous: run both readings and
+        // union the segments (fail-closed — extra segments can only reveal
+        // more dangerous commands, never hide one).
+        if (/\\["']/.test(cmd)) {
+            var ps = splitTopCommandsOnce(cmd, splitPipe, true);
+            // Prefer the reading that yields more segments: more splits can
+            // only reveal more commands (fail-closed). Only union when both
+            // readings agree on the count.
+            if (ps.length > posix.length) return ps;
+            if (posix.length > ps.length) return posix;
+            var seen = {};
+            var merged = [];
+            var all = posix.concat(ps);
+            for (var k = 0; k < all.length; k++) {
+                var seg = all[k].trim();
+                if (!seg || seen[seg]) continue;
+                seen[seg] = 1;
+                merged.push(seg);
+            }
+            return merged;
+        }
+        return posix;
+    }
+
+    function splitTopCommandsOnce(cmd, splitPipe, powershell) {
         var segs = [];
         var cur = "";
         var quote = null;
         for (var i = 0; i < cmd.length; i++) {
             var c = cmd.charAt(i);
+            if (quote === "$'") {
+                // Bash ANSI-C quoting: `\'` is an escaped quote, not a close.
+                cur += c;
+                if (c === "\\" && i + 1 < cmd.length) {
+                    cur += cmd.charAt(i + 1);
+                    i++;
+                } else if (c === "'") {
+                    quote = null;
+                }
+                continue;
+            }
             if (quote) {
                 cur += c;
-                if (quote === '"' && c === "\\") {
+                if (quote === '"' && c === "\\" && !powershell && i + 1 < cmd.length) {
                     cur += cmd.charAt(i + 1);
                     i++;
                 } else if (c === quote) {
@@ -56,9 +95,27 @@ globalThis.aiHook = (function () {
                 }
                 continue;
             }
-            if (c === "\\" && i + 1 < cmd.length) {
-                cur += c + cmd.charAt(i + 1);
-                i++;
+            // `#` starts a comment only at a word boundary. Quotes/apostrophes
+            // inside the comment are prose and must never open a quote state.
+            if (c === "#" && (i === 0 || /[\s;|&]/.test(cmd.charAt(i - 1)))) {
+                while (i + 1 < cmd.length && cmd.charAt(i + 1) !== "\n" && cmd.charAt(i + 1) !== "\r") i++;
+                continue;
+            }
+            if (c === "$" && cmd.charAt(i + 1) === "'") {
+                quote = "$'"; cur += "$'"; i++;
+                continue;
+            }
+            if (c === "\\" && !powershell) {
+                var nxt = cmd.charAt(i + 1);
+                // Outside quotes only quote/backslash escaping is portable. A
+                // backslash before anything else (notably Windows paths such
+                // as `C:\;`) stays literal so a following separator still
+                // splits the command instead of being swallowed.
+                if (nxt === "'" || nxt === '"' || nxt === "\\") {
+                    cur += c + nxt; i++;
+                    continue;
+                }
+                cur += c;
                 continue;
             }
             if (c === '"' || c === "'") { quote = c; cur += c; continue; }
@@ -114,4 +171,4 @@ globalThis.aiHook = (function () {
         hasWriteVector: hasWriteVector
     };
 })();
-"#;
+"##;
