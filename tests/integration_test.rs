@@ -967,6 +967,22 @@ fn test_loader_directory_load_is_sorted_and_deterministic() {
 }
 
 #[test]
+fn test_loader_accepts_cjs_and_mjs_rule_files() {
+    let tmp_root = std::env::temp_dir().join(format!("ai-hook-loader-ext-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let cjs = tmp_root.join("a.cjs");
+    let mjs = tmp_root.join("b.mjs");
+    std::fs::write(&cjs, "export default function() { return null; }").unwrap();
+    std::fs::write(&mjs, "export default function() { return null; }").unwrap();
+
+    let rules = RuleLoader::load_rules(&[cjs.clone(), mjs.clone()]);
+    assert_eq!(rules.len(), 2, "bridge accepts .cjs/.mjs, loader must too");
+    assert!(RuleLoader::unloadable_explicit_paths(&[cjs, mjs]).is_empty());
+
+    std::fs::remove_dir_all(&tmp_root).ok();
+}
+
+#[test]
 fn test_loader_reports_explicit_paths_that_load_nothing() {
     let tmp_root =
         std::env::temp_dir().join(format!("ai-hook-loader-strict-{}", std::process::id()));

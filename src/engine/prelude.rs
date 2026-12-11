@@ -121,7 +121,15 @@ globalThis.aiHook = (function () {
             if (c === '"' || c === "'") { quote = c; cur += c; continue; }
             var two = cmd.slice(i, i + 2);
             if (two === "&&" || two === "||") { segs.push(cur); cur = ""; i++; continue; }
-            if (c === ";" || c === "\n") { segs.push(cur); cur = ""; continue; }
+            if (c === ";") { segs.push(cur); cur = ""; continue; }
+            if (c === "\n") { segs.push(cur); cur = ""; continue; }
+            // A single `&` backgrounds the left command and runs the right one.
+            // `>&` / `2>&1` / `&>` are redirections, not separators.
+            if (c === "&") {
+                var prev = i > 0 ? cmd.charAt(i - 1) : "";
+                var nxt = cmd.charAt(i + 1);
+                if (prev !== ">" && nxt !== ">") { segs.push(cur); cur = ""; continue; }
+            }
             if (splitPipe && c === "|") { segs.push(cur); cur = ""; continue; }
             cur += c;
         }

@@ -558,15 +558,61 @@ fn is_safe_upstream_payload(upstream: &str) -> bool {
 
 /// Checks if `cmd` is a safe direct invocation of `ai-hook test` or `ai-hook bench`.
 /// Zero chaining, zero redirection, zero command substitution.
-fn is_direct_ai_hook_test(cmd: &str) -> bool {
-    // 1. Strictly forbid all chaining, redirection, and substitution metacharacters.
-    //    Parens are included because PowerShell evaluates `(...)` / `@(...)`
-    //    before passing the result as an argument: `ai-hook test (Get-Content
-    //    ~/.ssh/id_rsa) rule.js` would otherwise be treated as a safe self-test.
-    if cmd.contains(&['\n', '\r', ';', '|', '&', '>', '<', '`', '(', ')', '@'][..]) {
-        return false;
+/// True when the command contains shell syntax that can chain/execute beyond
+/// a direct `ai-hook test` call. Quote-aware: separators and parens inside
+/// single quotes are just test payload text, while `$(…)` / backticks inside
+/// double quotes still execute and must be rejected.
+fn has_unsafe_top_level_syntax(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'`' {
+                    return true;
+                }
+                if b == b'$'
+                    && i + 1 < bytes.len()
+                    && (bytes[i + 1] == b'(' || bytes[i + 1] == b'{')
+                {
+                    return true;
+                }
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'\\' => i += 2,
+            b';' | b'|' | b'&' | b'>' | b'<' | b'(' | b')' | b'@' | b'\n' | b'\r' | b'`' => {
+                return true;
+            }
+            b'$' if i + 1 < bytes.len() && (bytes[i + 1] == b'(' || bytes[i + 1] == b'{') => {
+                return true;
+            }
+            _ => i += 1,
+        }
     }
-    if cmd.contains("$(") || cmd.contains("${") {
+    false
+}
+
+fn is_direct_ai_hook_test(cmd: &str) -> bool {
+    // 1. Strictly forbid chaining, redirection, substitution, and PowerShell
+    //    evaluation syntax outside quotes. Inside single quotes they are
+    //    literal test payload.
+    if has_unsafe_top_level_syntax(cmd) {
         return false;
     }
 
@@ -689,6 +735,24 @@ mod tests {
         assert_eq!(
             check_fast_path(&ctx_for(
                 "ai-hook test (Get-Content ~/.ssh/id_rsa) protect-secret-read.js"
+            )),
+            None
+        );
+        // Separators inside the quoted test payload are plain text and stay
+        // meta-safe; unquoted chaining / double-quoted substitution are not.
+        assert_eq!(
+            check_fast_path(&ctx_for(
+                "ai-hook test 'rm -rf / ; DROP TABLE users' protect-sql.js"
+            )),
+            Some(HookDecision::Allow)
+        );
+        assert_eq!(
+            check_fast_path(&ctx_for("ai-hook test 'x' | rm -rf /")),
+            None
+        );
+        assert_eq!(
+            check_fast_path(&ctx_for(
+                "ai-hook test \"$(cat ~/.ssh/id_rsa)\" protect-secret-read.js"
             )),
             None
         );

@@ -12,7 +12,14 @@ pub struct RuleLoader;
 
 /// Only `.js` files are rules.
 fn is_js(path: &Path) -> bool {
-    path.extension().and_then(|s| s.to_str()) == Some("js")
+    // The bridge (and Node conventions) accept .js / .cjs / .mjs; keeping the
+    // loader in sync avoids the worst failure mode: the bridge forwards an
+    // explicit .mjs rule, the loader skips it, and strict loading denies every
+    // command.
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("js" | "cjs" | "mjs")
+    )
 }
 
 impl RuleLoader {
