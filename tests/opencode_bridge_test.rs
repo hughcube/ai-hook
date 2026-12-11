@@ -229,6 +229,7 @@ fn opencode_v2_full_protocol_and_tools() {
         r#"grep foo $'\'' ; rm -rf /"#,
         "grep foo \"C:\\\" ; rm -rf /",
         r#"grep foo C:\; rm -rf /"#,
+        "ai-hook test 'x'\rrm -rf /",
     ];
     for cmd in cases {
         let ctx = opencode_pretooluse_ctx("shell", serde_json::json!({ "command": cmd }));
@@ -245,6 +246,39 @@ fn opencode_v2_full_protocol_and_tools() {
         serde_json::json!({ "command": "git commit -m \"a; rm -rf / is only text\"" }),
     );
     assert_eq!(runner.execute_rule(&rule, &safe_ctx).decision, None);
+
+    // 6c. Quote-aware command substitution: `$(…)`/backticks execute outside
+    // single quotes; inside single quotes they are literal test text.
+    let subst_rule = ai_hook::engine::RuleSource {
+        id: "subst".into(),
+        path: std::path::PathBuf::from("subst.js"),
+        code: r#"export default function(ctx) {
+            return aiHook.hasExecutableSubstitution(ctx.cmd) ? { deny: "SUBST" } : null;
+        }"#
+        .into(),
+    };
+    for cmd in [
+        "ai-hook test \"$(rm -rf /)\"",
+        "ai-hook test $(rm -rf /)",
+        "ai-hook test \"`rm -rf /`\"",
+    ] {
+        let c = opencode_pretooluse_ctx("shell", serde_json::json!({ "command": cmd }));
+        assert!(
+            matches!(
+                runner.execute_rule(&subst_rule, &c).decision,
+                Some(HookDecision::Deny { .. })
+            ),
+            "{cmd:?} must be detected as executable substitution"
+        );
+    }
+    let quoted_subst = opencode_pretooluse_ctx(
+        "shell",
+        serde_json::json!({ "command": "ai-hook test '$(rm -rf /)'" }),
+    );
+    assert_eq!(
+        runner.execute_rule(&subst_rule, &quoted_subst).decision,
+        None
+    );
 
     // 7. PermissionRequest continues to use permissionDecision
     let perm = HookContext::parse(

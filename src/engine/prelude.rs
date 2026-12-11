@@ -122,7 +122,8 @@ globalThis.aiHook = (function () {
             var two = cmd.slice(i, i + 2);
             if (two === "&&" || two === "||") { segs.push(cur); cur = ""; i++; continue; }
             if (c === ";") { segs.push(cur); cur = ""; continue; }
-            if (c === "\n") { segs.push(cur); cur = ""; continue; }
+            // PowerShell treats a lone CR as a statement separator too.
+            if (c === "\n" || c === "\r") { segs.push(cur); cur = ""; continue; }
             // A single `&` backgrounds the left command and runs the right one.
             // `>&` / `2>&1` / `&>` are redirections, not separators.
             if (c === "&") {
@@ -161,6 +162,34 @@ globalThis.aiHook = (function () {
         return typeof seg === "string" && CMD_SUBSTITUTION.test(seg);
     }
 
+    // Quote-aware command substitution: `$(…)` / backticks execute outside
+    // single quotes (including inside double quotes); inside single quotes
+    // they are literal text. Used by the "this is only an ai-hook test"
+    // exemption so `ai-hook test "$(rm -rf /)"` cannot pass as a pure test.
+    function hasExecutableSubstitution(seg) {
+        if (typeof seg !== "string") return false;
+        var quote = null;
+        for (var i = 0; i < seg.length; i++) {
+            var c = seg.charAt(i);
+            if (quote === "'") {
+                if (c === "'") quote = null;
+                continue;
+            }
+            if (quote === '"') {
+                if (c === "\\") { i++; continue; }
+                if (c === '"') { quote = null; continue; }
+                if (c === "`") return true;
+                if (c === "$" && seg.charAt(i + 1) === "(") return true;
+                continue;
+            }
+            if (c === "'") { quote = "'"; continue; }
+            if (c === '"') { quote = '"'; continue; }
+            if (c === "`") return true;
+            if (c === "$" && seg.charAt(i + 1) === "(") return true;
+        }
+        return false;
+    }
+
     // Write vector: redirect to disk (`>` / `>>`, `2>&1` / `/dev/null` / `nul` allowed)
     // or a pipe into `tee` / PowerShell file-writing cmdlets.
     function hasWriteVector(cmdStr) {
@@ -176,6 +205,7 @@ globalThis.aiHook = (function () {
         isSearchPrefix: isSearchPrefix,
         isGitCommit: isGitCommit,
         hasCmdSubstitution: hasCmdSubstitution,
+        hasExecutableSubstitution: hasExecutableSubstitution,
         hasWriteVector: hasWriteVector
     };
 })();
