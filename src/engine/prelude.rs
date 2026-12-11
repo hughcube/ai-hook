@@ -56,6 +56,11 @@ globalThis.aiHook = (function () {
                 }
                 continue;
             }
+            if (c === "\\" && i + 1 < cmd.length) {
+                cur += c + cmd.charAt(i + 1);
+                i++;
+                continue;
+            }
             if (c === '"' || c === "'") { quote = c; cur += c; continue; }
             var two = cmd.slice(i, i + 2);
             if (two === "&&" || two === "||") { segs.push(cur); cur = ""; i++; continue; }

@@ -260,7 +260,7 @@ fn chinese_tutorial_body() -> String {
   OpenCode V2 通过进程内插件 `agents-bridge` 异步调用本机 `ai-hook`
   （设 OPENCODE_COMPAT=1 识别为 platform:"opencode"）。
   支持完整的 JSON 协议通道：
-    · PreToolUse → permissionDecision: deny + updatedInput + additionalContext；
+    · PreToolUse → permissionDecision: deny + updatedInput；
     · PostToolUse → decision: block + additionalContext + updatedToolOutput；
     · UserPromptSubmit → decision: block + additionalContext；
     · PermissionRequest → permissionDecision: allow/deny。
@@ -657,7 +657,7 @@ V. Host decision matrix (can_ask × mode; output is mapped automatically)
   OpenCode V2 invokes `ai-hook` via its `agents-bridge` server plugin (setting
   OPENCODE_COMPAT=1 so platform is classified as "opencode").
   Full JSON protocol channels are supported:
-    · PreToolUse → `permissionDecision: "deny"` + `updatedInput` + `additionalContext`;
+    · PreToolUse → `permissionDecision: "deny"` + `updatedInput`;
     · PostToolUse → `decision: "block"` + `additionalContext` + `updatedToolOutput`;
     · UserPromptSubmit → `decision: "block"` + `additionalContext`;
     · PermissionRequest → `permissionDecision: allow/deny`.

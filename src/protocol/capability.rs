@@ -272,15 +272,16 @@ pub fn capabilities(platform: Platform, event: HookEvent) -> Capabilities {
             F::None,
         )
         .gated(),
-        // OpenCode V2（agents-bridge 插件直连）：完整支持 JSON 协议决策（deny /
-        // updatedInput / additionalContext）；因 V2 共享后台服务无法感知客户端是否
-        // 开启 --dangerously-skip-permissions，协议 ask 保持关闭（A::None），
-        // confirm 决策一律经 ai-hook 原生 GUI 弹窗或无头 fail-closed 拒绝，绝不失守。
+        // OpenCode V2（agents-bridge 插件直连）：PreToolUse 支持 JSON 协议决策
+        // （deny / updatedInput），因 V2 `tool.hook("execute.before")` 无
+        // additionalContext/systemMessage 注入通道，I/notify 保持关闭（I::None, false）；
+        // 且因 V2 共享后台服务无法感知 --dangerously-skip-permissions，协议 ask 保持关闭
+        // （A::None），confirm 一律经 ai-hook 原生 GUI 弹窗或无头 fail-closed 拒绝。
         (P::OpenCode, E::PreToolUse) => Capabilities::new(
             D::PermissionDecision,
             A::None,
-            I::AdditionalContext,
-            true,
+            I::None,
+            false,
             M::UpdatedInput,
             R::None,
             F::None,
@@ -747,7 +748,7 @@ mod tests {
         assert_eq!(pre.deny, DenyShape::PermissionDecision);
         assert!(!pre.can_ask());
         assert_eq!(pre.mutate_input, MutateShape::UpdatedInput);
-        assert!(pre.can_inject());
+        assert!(!pre.can_inject());
         // PermissionRequest uses permissionDecision.
         assert_eq!(
             capabilities(Platform::OpenCode, HookEvent::PermissionRequest).deny,

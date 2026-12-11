@@ -18,7 +18,7 @@ use ai_hook::logging;
 use ai_hook::protocol::input::env_flag_true;
 use ai_hook::protocol::{
     ConfirmPath, HookContext, HookDecision, confirm_path, format_ask_prompt,
-    resolve_action_description,
+    resolve_action_description, resolve_context_target,
 };
 use ai_hook::ui::{DialogResult, GuiDialog};
 use ai_hook::{eprint_ts, errln, outln};
@@ -1373,19 +1373,14 @@ fn handle_dispatch(args: &Cli) {
 
             match c_path {
                 ConfirmPath::Popup => {
-                    let prompt_target = ctx
-                        .cmd
-                        .as_deref()
-                        .filter(|c| !c.is_empty())
-                        .or_else(|| ctx.file.as_ref().and_then(|f| f.path.as_deref()))
-                        .unwrap_or("");
+                    let prompt_target = resolve_context_target(&ctx);
                     let prompt_title = title.as_deref().unwrap_or_else(|| t(Msg::M058));
                     let prompt_agent = ctx.platform.to_string();
                     let t_gui = Instant::now();
                     let res = GuiDialog::confirm_detailed(
                         prompt_title,
                         reason,
-                        prompt_target,
+                        &prompt_target,
                         &prompt_agent,
                         timeout,
                     );
@@ -1401,12 +1396,7 @@ fn handle_dispatch(args: &Cli) {
             }
 
             if let Some(ref mut col) = *debug_col_cell.borrow_mut() {
-                let prompt_target = ctx
-                    .cmd
-                    .as_deref()
-                    .filter(|c| !c.is_empty())
-                    .or_else(|| ctx.file.as_ref().and_then(|f| f.path.as_deref()))
-                    .unwrap_or("");
+                let prompt_target = resolve_context_target(&ctx);
                 let prompt_title = title.as_deref().unwrap_or_else(|| t(Msg::M058));
                 let trigger_reason = if args.force_gui || env_flag_true("AI_HOOK_FORCE_GUI") {
                     "GuiForcedByCli"
@@ -1814,7 +1804,7 @@ fn classify_sim_tool(tool: &str) -> SimToolKind {
     ) {
         return SimToolKind::Command;
     }
-    if lower == "apply_patch" || lower == "patch" {
+    if matches!(lower.as_str(), "apply_patch" | "patch" | "applypatch") {
         return SimToolKind::ApplyPatch;
     }
     // File tools (normalize_semantics §6: read/write/edit/delete/list).

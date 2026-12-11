@@ -43,10 +43,15 @@ pub fn resolve_context_target(ctx: &HookContext) -> String {
     {
         return cmd.to_string();
     }
-    if let Some(path) = ctx.file.as_ref().and_then(|f| f.path.as_deref())
-        && !path.is_empty()
-    {
-        return path.to_string();
+    if let Some(file) = ctx.file.as_ref() {
+        if file.paths.len() > 1 {
+            return file.paths.join(", ");
+        }
+        if let Some(path) = file.path.as_deref()
+            && !path.is_empty()
+        {
+            return path.to_string();
+        }
     }
     if let Some(mcp) = ctx.mcp.as_ref() {
         let s = mcp.server.as_deref().unwrap_or("");

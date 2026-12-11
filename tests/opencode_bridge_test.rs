@@ -2,7 +2,10 @@
 //!
 //! 平台判别依赖进程级环境变量，单独成文件避免与其他并发集成测试互相干扰。
 
-use ai_hook::protocol::{FileAction, HookContext, HookDecision, Mutation, Platform, capabilities};
+use ai_hook::protocol::{
+    AgentKind, FileAction, HookContext, HookDecision, Mutation, Platform, capabilities,
+    resolve_context_target,
+};
 
 fn clear_host_env() {
     unsafe {
@@ -136,11 +139,12 @@ fn opencode_v2_full_protocol_and_tools() {
         "{prompt_inj}"
     );
 
-    // 6. V2 `patch` tool: extracts `*** Move to:` into paths and respects first target action
+    // 6. V2 `patch` / `applypatch` tool: extracts `*** Move to:` into paths, ignores diff context lines,
+    //    and exposes ALL target paths in `resolve_context_target` (prevents hiding tail targets in GUI prompt)
     let patch_move = opencode_pretooluse_ctx(
         "patch",
         serde_json::json!({
-            "patchText": "*** Update File: tmp.txt\n*** Move to: .env\n@@ -1 +1 @@\n-a\n+b\n"
+            "patchText": "*** Update File: tmp.txt\n*** Move to: .env\n@@ -1 +1 @@\n *** Delete File: context-only.txt\n-a\n+b\n"
         }),
     );
     let f1 = patch_move
@@ -149,6 +153,29 @@ fn opencode_v2_full_protocol_and_tools() {
         .expect("patch must populate ctx.file");
     assert_eq!(f1.paths, vec!["tmp.txt", ".env"]);
     assert_eq!(f1.action, FileAction::Edit);
+    assert_eq!(resolve_context_target(&patch_move), "tmp.txt, .env");
+
+    let patch_alias = opencode_pretooluse_ctx(
+        "ApplyPatch",
+        serde_json::json!({
+            "patchText": "*** Update File: secret.conf\n"
+        }),
+    );
+    let fa = patch_alias
+        .file
+        .as_ref()
+        .expect("ApplyPatch alias must populate ctx.file");
+    assert_eq!(fa.paths, vec!["secret.conf"]);
+
+    let subagent = opencode_pretooluse_ctx(
+        "subagent",
+        serde_json::json!({ "description": "explore repo", "prompt": "find hooks" }),
+    );
+    let ag = subagent
+        .agent
+        .as_ref()
+        .expect("subagent must populate ctx.agent");
+    assert_eq!(ag.kind, AgentKind::Agent);
 
     let patch_del = opencode_pretooluse_ctx(
         "patch",
@@ -162,6 +189,29 @@ fn opencode_v2_full_protocol_and_tools() {
         .expect("patch delete must populate ctx.file");
     assert_eq!(f2.paths, vec!["secret.sql"]);
     assert_eq!(f2.action, FileAction::Delete);
+
+    // 6b. prelude splitTopCommands handles unquoted backslash escapes (echo \' ; rm -rf /)
+    let runner = ai_hook::engine::RuleRunner::new().expect("runner init");
+    let rule = ai_hook::engine::RuleSource {
+        id: "split-escape".into(),
+        path: std::path::PathBuf::from("split-escape.js"),
+        code: r#"export default function(ctx) {
+            const segs = aiHook.splitTopCommands(ctx.cmd);
+            return segs.length === 2 ? { deny: "SPLIT_OK:" + segs[1].trim() } : null;
+        }"#
+        .into(),
+    };
+    let esc_ctx = opencode_pretooluse_ctx(
+        "shell",
+        serde_json::json!({ "command": r"echo \' ; rm -rf /" }),
+    );
+    let esc_res = runner.execute_rule(&rule, &esc_ctx);
+    match esc_res.decision {
+        Some(HookDecision::Deny { reason }) => {
+            assert!(reason.contains("SPLIT_OK:rm -rf /"), "{reason}")
+        }
+        other => panic!("expected Some(Deny(SPLIT_OK)), got {other:?}"),
+    }
 
     // 7. PermissionRequest continues to use permissionDecision
     let perm = HookContext::parse(

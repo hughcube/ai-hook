@@ -555,7 +555,10 @@ fn extract_patch_targets(patch: &str) -> Vec<(String, FileAction)> {
     let mut targets = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for line in patch.lines() {
-        let t = line.trim_start();
+        // Unified diff context lines start with a leading space (' '); do NOT
+        // trim_start() them, otherwise editing docs/tests containing
+        // ` *** Delete File: ...` would falsely register as a patch target.
+        let t = line.trim_end_matches('\r');
         let (raw_target, action) = if let Some(rest) = t.strip_prefix("*** Update File:") {
             (rest.trim(), FileAction::Edit)
         } else if let Some(rest) = t.strip_prefix("*** Add File:") {
@@ -798,7 +801,7 @@ fn normalize_semantics(
     // patch text ("*** Update/Add/Delete File:" & "*** Move to:") instead of a
     // path argument. Extract all targets into `paths` (preserving first target's
     // path and action for cross-host contract stability).
-    if (lower == "apply_patch" || lower == "patch")
+    if matches!(lower.as_str(), "apply_patch" | "patch" | "applypatch")
         && let Some(patch) = get_str(args, &["patchText", "patch_text", "patch", "command"])
     {
         let targets = extract_patch_targets(patch);
@@ -839,6 +842,7 @@ fn normalize_semantics(
         | "edit_notebook"
         | "apply_patch"
         | "patch"
+        | "applypatch"
         | "replace"
         | "replace_file_content"
         | "multi_replace_file_content"
