@@ -261,6 +261,10 @@ fn opencode_v2_full_protocol_and_tools() {
         "ai-hook test \"$(rm -rf /)\"",
         "ai-hook test $(rm -rf /)",
         "ai-hook test \"`rm -rf /`\"",
+        "ai-hook test <(rm -rf /)",
+        "ai-hook test >(rm -rf /)",
+        "ai-hook test (rm -rf /)",
+        "ai-hook test @(rm -rf /)",
     ] {
         let c = opencode_pretooluse_ctx("shell", serde_json::json!({ "command": cmd }));
         assert!(
@@ -279,6 +283,12 @@ fn opencode_v2_full_protocol_and_tools() {
         runner.execute_rule(&subst_rule, &quoted_subst).decision,
         None
     );
+    // Process substitution / PowerShell parens inside single quotes are text.
+    let quoted_ps = opencode_pretooluse_ctx(
+        "shell",
+        serde_json::json!({ "command": "ai-hook test 'x <(y) >(z) (w) @(v)'" }),
+    );
+    assert_eq!(runner.execute_rule(&subst_rule, &quoted_ps).decision, None);
 
     // 7. PermissionRequest continues to use permissionDecision
     let perm = HookContext::parse(

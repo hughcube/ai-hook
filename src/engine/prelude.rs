@@ -162,10 +162,11 @@ globalThis.aiHook = (function () {
         return typeof seg === "string" && CMD_SUBSTITUTION.test(seg);
     }
 
-    // Quote-aware command substitution: `$(…)` / backticks execute outside
-    // single quotes (including inside double quotes); inside single quotes
-    // they are literal text. Used by the "this is only an ai-hook test"
-    // exemption so `ai-hook test "$(rm -rf /)"` cannot pass as a pure test.
+    // Quote-aware executable substitution:
+    //   - `$(…)` / backticks execute outside single quotes (double quotes too)
+    //   - bash process substitution `<(...)` / `>(...)` outside quotes
+    //   - PowerShell sub-expressions `(...)` / `@(...)` outside quotes
+    // Inside single quotes all of these are literal test text.
     function hasExecutableSubstitution(seg) {
         if (typeof seg !== "string") return false;
         var quote = null;
@@ -186,6 +187,12 @@ globalThis.aiHook = (function () {
             if (c === '"') { quote = '"'; continue; }
             if (c === "`") return true;
             if (c === "$" && seg.charAt(i + 1) === "(") return true;
+            // bash process substitution, PowerShell sub-expression / array
+            // sub-expression. Fail-closed: any bare `(` is potentially
+            // evaluated by the host shell before ai-hook sees the argument.
+            if ((c === "<" || c === ">") && seg.charAt(i + 1) === "(") return true;
+            if (c === "(") return true;
+            if (c === "@" && seg.charAt(i + 1) === "(") return true;
         }
         return false;
     }
