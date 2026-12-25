@@ -77,6 +77,15 @@ fn attach_parent_console() {
         if !need_input && !need_output && !need_error {
             return;
         }
+        // If ANY standard stream is already a valid redirected handle (typical
+        // hook invocation where the host pipes stdout/stdin), do NOT backfill
+        // CONIN$ — attaching the parent console's stdin would flip
+        // `stdin().is_terminal()` to true and cause `handle_dispatch` to print
+        // help and exit 0 (fail-open). Only attach when stdout is also missing
+        // (pure interactive CLI launch).
+        if !need_output {
+            return;
+        }
         // Only attach when there is a real interactive parent to talk to.
         if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
             return;
@@ -417,17 +426,11 @@ fn process_and_filter_args(args: &[OsString]) -> Result<Vec<OsString>, String> {
                     i += 1;
                 }
             } else {
-                // Unrecognized flag: ignore it!
-                // If it doesn't have an inline '=' and next token looks like an argument value, skip that too.
-                if !has_inline && i + 1 < args.len() {
-                    let next_str = args[i + 1].to_str().unwrap_or("");
-                    if !next_str.starts_with('-')
-                        && !is_valid_subcommand(next_str)
-                        && !is_likely_script_or_path(next_str)
-                    {
-                        i += 1;
-                    }
-                }
+                // Unrecognized flag: ignore ONLY the flag token itself.
+                // Never speculatively swallow the next positional token,
+                // otherwise `--unknown missing_rules_dir` would drop the rule
+                // path and fail-open, or `--unknown "DROP TABLE"` would corrupt
+                // `ai-hook test` arguments.
             }
             i += 1;
             continue;
@@ -729,7 +732,19 @@ fn main() {
             let _ = cmd.print_help();
             outln!();
         }
-        None => handle_dispatch(&args),
+        None => {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_dispatch(&args)))
+                .is_err()
+            {
+                eprint_ts!("[ai-hook] {}", t(Msg::M059));
+                logging::framework("error", "hook dispatch panicked (fail-closed deny)");
+                let ctx = HookContext::parse("");
+                let dec = HookDecision::Deny {
+                    reason: t(Msg::M060).to_string(),
+                };
+                emit(&dec, &ctx, None);
+            }
+        }
     }
 }
 
@@ -750,8 +765,8 @@ fn print_output(output: &str) {
     let flush = if output.is_empty() {
         Ok(())
     } else {
-        outln!("{}", output);
-        std::io::stdout().flush()
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{output}").and_then(|_| out.flush())
     };
     // Final mark is taken after flushing the decision, so it reflects the
     // whole lifecycle; everything after it is `exit()` teardown.
@@ -1071,7 +1086,7 @@ fn handle_dispatch(args: &Cli) {
                 let out = dec.to_json_output(&ctx, None);
                 let l = lang();
                 col.interaction = Some(InteractionTrace {
-                    confirm_path: "Ask".to_string(),
+                    confirm_path: "AutoDeny".to_string(),
                     gui_approved: None,
                     dialog_duration_ms: None,
                     user_action: Some("NotApplicable".to_string()),
@@ -1080,7 +1095,7 @@ fn handle_dispatch(args: &Cli) {
                     engine_action: "Confirm".to_string(),
                     final_effect: "Blocked".to_string(),
                     ask: Some(AskTrace {
-                        channel: "HostTerminalInline".to_string(),
+                        channel: "NoneAutoDeny".to_string(),
                         trigger_reason: "UnparseablePayload".to_string(),
                         protocol_op: Some("deny".to_string()),
                         title: None,
@@ -1817,6 +1832,7 @@ const TEST_PLATFORMS: &[&str] = &[
     "gemini",
     "antigravity",
     "opencode",
+    "octop",
 ];
 
 /// Builds the envelope a host would really deliver for a command tool call.
@@ -1842,17 +1858,8 @@ enum SimToolKind {
 
 fn classify_sim_tool(tool: &str) -> SimToolKind {
     let lower = tool.to_ascii_lowercase();
-    // Command tools (normalize_semantics §1).
-    if matches!(
-        lower.as_str(),
-        "bash"
-            | "run_command"
-            | "run_shell_command"
-            | "shell"
-            | "powershell"
-            | "command"
-            | "terminal"
-    ) {
+    // Command tools (shared with normalize_semantics §1).
+    if ai_hook::protocol::input::is_supported_command_tool(&lower) {
         return SimToolKind::Command;
     }
     if matches!(lower.as_str(), "apply_patch" | "patch" | "applypatch") {
@@ -1866,12 +1873,13 @@ fn classify_sim_tool(tool: &str) -> SimToolKind {
             // Write.
             | "write" | "write_file" | "write_to_file" | "create_file" | "overwrite_file"
             // Edit.
-            | "edit" | "multi_edit" | "notebookedit" | "replace"
+            | "edit" | "multi_edit" | "multiedit" | "notebookedit" | "notebook_edit"
+            | "editnotebook" | "edit_notebook" | "replace"
             | "replace_file_content" | "multi_replace_file_content" | "edit_file" | "modify_file"
             // Delete.
             | "delete" | "delete_file" | "remove_file" | "rm" | "remove" | "unlink" | "unlink_file"
             // List.
-            | "list_dir" | "list_directory" | "list" | "read_dir"
+            | "list_dir" | "list_directory" | "list" | "read_dir" | "ls"
     ) {
         return SimToolKind::File;
     }
@@ -1940,9 +1948,20 @@ fn synthetic_payload(
                 .to_string()
         }
         "gemini" => {
+            // Map canonical CLI event names to Gemini's native vocabulary so
+            // `ai-hook test --platform gemini "cmd" rule.js` exercises real
+            // Gemini capabilities instead of hitting `(Gemini, PreToolUse) => NONE`.
+            let gemini_event = match event {
+                "PreToolUse" => "BeforeTool",
+                "PostToolUse" => "AfterTool",
+                "UserPromptSubmit" => "BeforeAgent",
+                "Stop" => "AfterAgent",
+                "PreCompact" => "PreCompress",
+                other => other,
+            };
             if is_prompt_event {
                 return json!({
-                    "hook_event_name": event,
+                    "hook_event_name": gemini_event,
                     "prompt": effective_prompt,
                     "session_id": "test-session",
                     "transcript_path": format!("{cwd}/.gemini/tmp/test-session.json"),
@@ -1963,7 +1982,7 @@ fn synthetic_payload(
                 }
             }
             json!({
-                "hook_event_name": event,
+                "hook_event_name": gemini_event,
                 "tool_name": tool,
                 "tool_input": input,
                 "session_id": "test-session",
@@ -1973,13 +1992,13 @@ fn synthetic_payload(
             .to_string()
         }
         // Claude-Code-shaped envelope: Claude Code, Codex, CodeBuddy,
-        // WorkBuddy and the OpenCode bridge. `transcript_path` carries the
-        // product directory, which is what lets the simulated platform resolve.
+        // WorkBuddy, Octop and the OpenCode bridge.
         _ => {
             let dir = match platform {
                 "codex" => ".codex",
                 "codebuddy" => ".codebuddy",
                 "workbuddy" => ".workbuddy",
+                "octop" => ".octop",
                 _ => ".claude",
             };
             if is_prompt_event {
@@ -1992,6 +2011,9 @@ fn synthetic_payload(
                 });
                 if platform == "codex" {
                     obj["turn_id"] = json!("test-turn");
+                }
+                if platform == "octop" {
+                    obj["host"] = json!("octop");
                 }
                 return obj.to_string();
             }
@@ -2025,6 +2047,9 @@ fn synthetic_payload(
             if platform == "codex" {
                 obj["turn_id"] = json!("test-turn");
             }
+            if platform == "octop" {
+                obj["host"] = json!("octop");
+            }
             obj.to_string()
         }
     }
@@ -2033,11 +2058,13 @@ fn synthetic_payload(
 /// Prints the JSON the host would really receive. Empty output means "allow"
 /// in every host protocol, so an empty render is named rather than left blank.
 fn print_rendered(decision: &HookDecision, ctx: &HookContext) {
-    let rendered = decision.to_json_output(ctx, None);
-    if rendered.is_empty() {
+    let rendered = decision.render(ctx, None);
+    if let Some((code, reason)) = rendered.exit() {
+        outln!("{}: [exit {code}] {reason}", t(Msg::M156));
+    } else if rendered.json().is_empty() {
         outln!("{}: {}", t(Msg::M156), t(Msg::M077));
     } else {
-        outln!("{}: {}", t(Msg::M156), rendered);
+        outln!("{}: {}", t(Msg::M156), rendered.json());
     }
 }
 
@@ -2241,21 +2268,29 @@ fn handle_bench(args: &Cli, iterations: usize, command: &str, platform: &str, sc
 }
 
 /// True when `name` is a log file of the requested sink.
+/// Strictly requires `.log` or `.log.<digits>` so non-log files ending with a
+/// digit (e.g. `ai-hook-backup-1`) are never matched.
 fn belongs_to_source(name: &str, source: &str) -> bool {
-    let stem = name
-        .strip_suffix(".log.1")
-        .or_else(|| name.strip_suffix(".log"))
-        .unwrap_or(name);
-    if !stem.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+    let base = if let Some(stem) = name.strip_suffix(".log") {
+        stem
+    } else if let Some((stem, slot)) = name.split_once(".log.") {
+        if slot.is_empty() || !slot.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        stem
+    } else {
+        return false;
+    };
+    if !base.chars().last().is_some_and(|c| c.is_ascii_digit()) {
         return false;
     }
     match source {
-        "audit" => stem.starts_with("ai-hook-audit-"),
-        "console" => stem.starts_with("ai-hook-console-"),
+        "audit" => base.starts_with("ai-hook-audit-"),
+        "console" => base.starts_with("ai-hook-console-"),
         "framework" => {
-            stem.starts_with("ai-hook-")
-                && !stem.starts_with("ai-hook-console-")
-                && !stem.starts_with("ai-hook-audit-")
+            base.starts_with("ai-hook-")
+                && !base.starts_with("ai-hook-console-")
+                && !base.starts_with("ai-hook-audit-")
         }
         _ => false,
     }
@@ -2386,6 +2421,7 @@ fn handle_logs(source: &str, tail: usize, level: Option<&str>, agent: Option<&st
             .and_then(|m| m.modified())
             .ok()
             .cmp(&a.metadata().and_then(|m| m.modified()).ok())
+            .then_with(|| b.cmp(a))
     });
 
     // Walk newest files first, taking the most recent `tail` matching lines.

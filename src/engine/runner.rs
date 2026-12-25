@@ -833,7 +833,28 @@ impl RuleRunner {
         // asking for confirmation would silently skip `protect-rm-root` for
         // `mihomo restart && rm -rf /`. Deny therefore wins outright; the
         // remaining outcomes are aggregated with Confirm > Modify > KeepGoing.
-        let mut deferred: Option<HookDecision> = None;
+        let mut deferred_confirm: Option<HookDecision> = None;
+        let mut merged_mutation = Mutation::default();
+        let mut fallback_unexpressable_mutation: Option<Mutation> = None;
+        let mut deferred_keep_going: Option<HookDecision> = None;
+        let caps = ctx.capabilities();
+
+        // Confirmation strength ranking: forced popup (gui:true / forceGui:true)
+        // outranks default confirm, which outranks terminal-only (gui:false).
+        let confirm_rank = |dec: &HookDecision| -> u8 {
+            match dec {
+                HookDecision::Confirm { gui, force_gui, .. } => {
+                    if force_gui.unwrap_or(false) || *gui == Some(true) {
+                        2
+                    } else if *gui == Some(false) {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                _ => 0,
+            }
+        };
 
         for rule in rules {
             // 2026-10-14：单独捕获「某条规则执行期间的 Rust panic」并把**规则名**带出来再抛出。
@@ -875,19 +896,57 @@ impl RuleRunner {
                 match dec {
                     HookDecision::Deny { .. } => return (dec, results),
                     HookDecision::Confirm { .. } => {
-                        // A human gate outranks a silent rewrite.
-                        if !matches!(deferred, Some(HookDecision::Confirm { .. })) {
-                            deferred = Some(dec);
+                        let should_replace = match &deferred_confirm {
+                            None => true,
+                            Some(prev) => confirm_rank(&dec) > confirm_rank(prev),
+                        };
+                        if should_replace {
+                            deferred_confirm = Some(dec);
                         }
                     }
-                    HookDecision::Modify(_) => {
-                        if deferred.is_none() {
-                            deferred = Some(dec);
+                    HookDecision::Modify(mut m) => {
+                        // Filter against host capabilities before merging so an
+                        // unexpressable slot (e.g. inject on OpenCode PreToolUse
+                        // or Antigravity Stop) never crowds out a valid modifier
+                        // or a control-flow KeepGoing decision.
+                        if (caps.can_inject() || caps.notify_user)
+                            && let Some(text) = m.inject.take()
+                        {
+                            merged_mutation.inject = Some(match merged_mutation.inject.take() {
+                                Some(prev) => format!("{prev}\n{text}"),
+                                None => text,
+                            });
+                        }
+                        if caps.notify_user
+                            && let Some(text) = m.notify.take()
+                        {
+                            merged_mutation.notify = Some(match merged_mutation.notify.take() {
+                                Some(prev) => format!("{prev}\n{text}"),
+                                None => text,
+                            });
+                        }
+                        if caps.can_mutate()
+                            && merged_mutation.mutate_input.is_none()
+                            && let Some(input) = m.mutate_input.take()
+                        {
+                            merged_mutation.mutate_input = Some(input);
+                        }
+                        if caps.can_replace()
+                            && merged_mutation.replace_output.is_none()
+                            && let Some(output) = m.replace_output.take()
+                        {
+                            merged_mutation.replace_output = Some(output);
+                        }
+                        // Keep the first unexpressable mutation separately ONLY
+                        // so `output.rs` can emit its capability warning when
+                        // no higher-priority decision won.
+                        if fallback_unexpressable_mutation.is_none() && !m.is_empty() {
+                            fallback_unexpressable_mutation = Some(m);
                         }
                     }
                     HookDecision::KeepGoing { .. } => {
-                        if deferred.is_none() {
-                            deferred = Some(dec);
+                        if deferred_keep_going.is_none() {
+                            deferred_keep_going = Some(dec);
                         }
                     }
                     HookDecision::Allow => {}
@@ -895,7 +954,22 @@ impl RuleRunner {
             }
         }
 
-        (deferred.unwrap_or(HookDecision::Allow), results)
+        // Priority order: Deny (short-circuited) > Confirm > KeepGoing (control-flow
+        // gate preventing early stop) > effective Modify > unexpressable Modify
+        // (for warning emission) > Allow.
+        let final_decision = if let Some(confirm) = deferred_confirm {
+            confirm
+        } else if let Some(kg) = deferred_keep_going {
+            kg
+        } else if !merged_mutation.is_empty() {
+            HookDecision::Modify(merged_mutation)
+        } else if let Some(unexp) = fallback_unexpressable_mutation {
+            HookDecision::Modify(unexp)
+        } else {
+            HookDecision::Allow
+        };
+
+        (final_decision, results)
     }
 }
 

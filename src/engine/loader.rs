@@ -50,9 +50,10 @@ impl RuleLoader {
                     Self::collect_from_path(Path::new(trimmed), &mut files, &mut seen);
                 }
             }
-            if !files.is_empty() {
-                return files;
-            }
+            // When AI_HOOK_RULES is explicitly configured (even if misconfigured
+            // and 0 rules loaded), NEVER fall back to untrusted local `./.ai-hook/`
+            // rules — return immediately so `handle_dispatch` triggers fail-closed.
+            return files;
         }
 
         // 3. Fallback to project-level rules directory if present (./.ai-hook/rules.js or ./.ai-hook/rules/)

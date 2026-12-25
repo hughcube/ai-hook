@@ -274,21 +274,57 @@ const MAX_ROTATION_SLOTS: u32 = 9;
 /// therefore silently drop records; taking the first free slot keeps every
 /// rotation until retention prunes it (`debug::log_file_matches` accepts any
 /// `.log.<digits>`).
+/// Serializes log rotation across concurrent `ai-hook` processes using an
+/// exclusive lock file (`create_new(true)`) and re-checks the live file size
+/// inside the critical section so two concurrent rotators never overwrite `.1`.
 fn rotate(path: &Path) {
     let Some(name) = path.file_name() else {
         return;
     };
     let name = name.to_string_lossy();
-    for slot in 1..=MAX_ROTATION_SLOTS {
-        let candidate = path.with_file_name(format!("{name}.{slot}"));
-        if !candidate.exists() {
-            let _ = std::fs::rename(path, &candidate);
-            return;
+    let lock_path = path.with_file_name(format!(".{name}.rotlock"));
+
+    // Clean up a stale lock left behind by a crashed process (> 30s old).
+    if let Ok(meta) = std::fs::metadata(&lock_path)
+        && let Ok(modified) = meta.modified()
+        && modified.elapsed().is_ok_and(|age| age.as_secs() > 30)
+    {
+        let _ = std::fs::remove_file(&lock_path);
+    }
+
+    // Best-effort lock acquisition: if another process already holds the lock,
+    // it is rotating right now — let it finish rather than clobbering `.1`.
+    let Ok(_lock_file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    else {
+        return;
+    };
+
+    // Double-check size after acquiring the lock: another process may have just
+    // rotated `path` before we acquired it.
+    let still_oversized = std::fs::metadata(path).is_ok_and(|m| m.len() > rotate_threshold());
+    if still_oversized {
+        let mut rotated = false;
+        for slot in 1..=MAX_ROTATION_SLOTS {
+            let candidate = path.with_file_name(format!("{name}.{slot}"));
+            if !candidate.exists() {
+                if std::fs::rename(path, &candidate).is_ok() {
+                    rotated = true;
+                }
+                break;
+            }
+        }
+        if !rotated {
+            let _ = std::fs::rename(path, path.with_file_name(format!("{name}.1")));
         }
     }
-    // Every slot taken: reuse the oldest rather than let the live file grow
-    // without bound. Retention prunes whole slots long before this is reached.
-    let _ = std::fs::rename(path, path.with_file_name(format!("{name}.1")));
+
+    // Explicitly close the lock handle before unlinking so Windows does not
+    // leave the lock file in a transient DELETE_PENDING state.
+    drop(_lock_file);
+    let _ = std::fs::remove_file(&lock_path);
 }
 
 /// Renames `path` to `<path>.1` once it exceeds the rotation threshold.

@@ -49,11 +49,14 @@ globalThis.aiHook = (function () {
         // more dangerous commands, never hide one).
         if (/\\["']/.test(cmd)) {
             var ps = splitTopCommandsOnce(cmd, splitPipe, true);
-            // Prefer the reading that yields more segments: more splits can
-            // only reveal more commands (fail-closed). Only union when both
-            // readings agree on the count.
-            if (ps.length > posix.length) return ps;
-            if (posix.length > ps.length) return posix;
+            // If one reading did not split the command at all (1 segment = whole
+            // raw string) while the other did (> 1), take the split reading so
+            // the unsplit whole string is not appended as a bogus tail segment.
+            // Whenever BOTH readings split into multiple segments, always take
+            // their deduplicated union (never drop the shorter side, which an
+            // attacker could exploit via segment-count padding).
+            if (ps.length <= 1 && posix.length > 1) return posix;
+            if (posix.length <= 1 && ps.length > 1) return ps;
             var seen = {};
             var merged = [];
             var all = posix.concat(ps);

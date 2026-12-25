@@ -1,0 +1,6 @@
+id: ai-hook
+version: 1.0.0
+name: ai-hook Security Guard
+kind: hook
+entry: main.py
+description: Native ai-hook bridge middleware for Octop (PreToolUse deny/ask/mutateInput, PostToolUse inject/replaceOutput, UserPromptSubmit).

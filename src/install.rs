@@ -35,8 +35,9 @@ fn parse_path_var(raw: &str) -> Vec<PathBuf> {
     // the *current drive*. On a workspace living on D: that silently produced
     // an empty PATH and every PATH lookup (duplicate-install gate, shadow scan)
     // saw nothing.
+    let trimmed = raw.trim().trim_matches('"');
     let is_native = {
-        let b = raw.as_bytes();
+        let b = trimmed.as_bytes();
         b.len() >= 3
             && b[0].is_ascii_alphabetic()
             && b[1] == b':'
@@ -140,19 +141,8 @@ pub fn resolve_global_install_dir(target_dir: Option<PathBuf>) -> PathBuf {
 
     let existing_paths = path_entries_from_env();
 
-    let norm_cmp = |p1: &Path, p2: &Path| -> bool {
-        let s1 = p1
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_lowercase();
-        let s2 = p2
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_lowercase();
-        s1 == s2
-    };
+    let norm_cmp =
+        |p1: &Path, p2: &Path| -> bool { normalize_path_entry(p1) == normalize_path_entry(p2) };
 
     // 0. Where this ai-hook itself lives. Build outputs are skipped so that
     //    running `install` from `target/release/` still reaches the PATH
@@ -277,52 +267,22 @@ pub fn install_binary_file(
         return Ok(InstallOutcome::AlreadyExists(dest_file));
     }
 
-    // 安装/覆盖保护：带备份与失败自动回滚兜底
-    let backup_path = if dest_exists {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        Some(dest_dir.join(format!("{}.old.{}", installed_binary_name(), nonce)))
-    } else {
-        None
-    };
+    // Atomic stage-verify-swap install: copy into a PID-unique staging file in
+    // `dest_dir`, verify size & `--version` before touching the live target,
+    // then atomically rename into place (never truncating a live binary).
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging_path = dest_dir.join(format!(
+        "{}.new-{}-{}.tmp",
+        installed_binary_name(),
+        std::process::id(),
+        nonce
+    ));
 
-    let mut backed_up = false;
-    if let Some(ref bak) = backup_path {
-        let _ = std::fs::remove_file(bak);
-        if std::fs::copy(&dest_file, bak).is_ok() {
-            backed_up = true;
-        }
-    }
-
-    let copy_res = match std::fs::copy(src_exe, &dest_file) {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            // Windows 兜底：如果目标文件可能因运行中被加写入锁，尝试重命名移开再复制
-            #[cfg(windows)]
-            {
-                if let Some(ref bak) = backup_path {
-                    if std::fs::rename(&dest_file, bak).is_ok() {
-                        backed_up = true;
-                        std::fs::copy(src_exe, &dest_file).map(|_| ())
-                    } else {
-                        Err(e)
-                    }
-                } else {
-                    Err(e)
-                }
-            }
-            #[cfg(not(windows))]
-            Err(e)
-        }
-    };
-
-    if let Err(e) = copy_res {
-        if backed_up && let Some(ref bak) = backup_path {
-            let _ = std::fs::remove_file(&dest_file);
-            let _ = std::fs::rename(bak, &dest_file);
-        }
+    if let Err(e) = std::fs::copy(src_exe, &staging_path) {
+        let _ = std::fs::remove_file(&staging_path);
         #[cfg(windows)]
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             return Err(format!(
@@ -338,14 +298,9 @@ pub fn install_binary_file(
 
     // 校验文件体积
     let src_len = std::fs::metadata(src_exe).map(|m| m.len()).ok();
-    let dest_len = std::fs::metadata(&dest_file).map(|m| m.len()).ok();
-    if src_len.is_some() && src_len != dest_len {
-        if backed_up && let Some(ref bak) = backup_path {
-            let _ = std::fs::remove_file(&dest_file);
-            let _ = std::fs::rename(bak, &dest_file);
-        } else {
-            let _ = std::fs::remove_file(&dest_file);
-        }
+    let staged_len = std::fs::metadata(&staging_path).map(|m| m.len()).ok();
+    if src_len.is_some() && src_len != staged_len {
+        let _ = std::fs::remove_file(&staging_path);
         return Err(format!(
             "{} {} ({}).",
             t(Msg::M095),
@@ -357,13 +312,13 @@ pub fn install_binary_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dest_file, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&staging_path, std::fs::Permissions::from_mode(0o755));
     }
 
-    // 自检验证：验证安装后的文件确实可用（Windows 下文件锁或 Defender 扫描可能导致短暂等待，做少量重试）
+    // 自检验证：先验证暂存文件，通过后再替换目标路径
     let mut verify_ok = false;
     for attempt in 0..5 {
-        if let Ok(o) = std::process::Command::new(&dest_file)
+        if let Ok(o) = std::process::Command::new(&staging_path)
             .arg("--version")
             .no_console_window()
             .output()
@@ -381,18 +336,59 @@ pub fn install_binary_file(
     }
 
     if !verify_ok {
-        if backed_up && let Some(ref bak) = backup_path {
-            let _ = std::fs::remove_file(&dest_file);
-            let _ = std::fs::rename(bak, &dest_file);
-        } else {
-            let _ = std::fs::remove_file(&dest_file);
-        }
-        return Err("安装后的二进制自检验证失败，已自动回滚原版本。".to_string());
+        let _ = std::fs::remove_file(&staging_path);
+        return Err("安装后的二进制自检验证失败，已自动回滚并保留原版本。".to_string());
     }
 
-    // 安装并验证完全成功，清理临时备份
-    if backed_up && let Some(ref bak) = backup_path {
-        let _ = std::fs::remove_file(bak);
+    // 原子就位：Unix 直接 rename 覆盖；Windows 先将旧文件移至 `.old` 再 rename 就位
+    let backup_path = if dest_exists {
+        Some(dest_dir.join(format!(
+            "{}.old-{}-{}.tmp",
+            installed_binary_name(),
+            std::process::id(),
+            nonce
+        )))
+    } else {
+        None
+    };
+
+    #[cfg(windows)]
+    let swap_res: std::io::Result<()> = {
+        if let Some(ref bak) = backup_path {
+            let _ = std::fs::remove_file(bak);
+            if let Err(e) = std::fs::rename(&dest_file, bak) {
+                Err(e)
+            } else if let Err(e) = std::fs::rename(&staging_path, &dest_file) {
+                let _ = std::fs::rename(bak, &dest_file);
+                Err(e)
+            } else {
+                let _ = std::fs::remove_file(bak);
+                Ok(())
+            }
+        } else {
+            std::fs::rename(&staging_path, &dest_file)
+        }
+    };
+
+    #[cfg(not(windows))]
+    let swap_res: std::io::Result<()> = {
+        let _ = &backup_path;
+        std::fs::rename(&staging_path, &dest_file)
+    };
+
+    if let Err(e) = swap_res {
+        let _ = std::fs::remove_file(&staging_path);
+        #[cfg(windows)]
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(format!(
+                "{} {}: {}\n   {}",
+                t(Msg::M093),
+                dest_file.display(),
+                e,
+                t(Msg::M094)
+            ));
+        }
+        return Err(format!("{} {}: {}", t(Msg::M093), dest_file.display(), e));
     }
 
     Ok(InstallOutcome::Installed(dest_file))

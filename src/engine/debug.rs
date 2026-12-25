@@ -462,15 +462,11 @@ pub fn prune_old_log_files(dir: &Path, prefix: &str, max_files: usize) {
         return;
     }
 
-    // Sort by file modification time (or file path as fallback).
-    // Older files appear first.
+    // Sort by file modification time with path tie-breaker (older files first).
     files.sort_by(|a, b| {
         let meta_a = a.metadata().and_then(|m| m.modified()).ok();
         let meta_b = b.metadata().and_then(|m| m.modified()).ok();
-        match (meta_a, meta_b) {
-            (Some(ta), Some(tb)) => ta.cmp(&tb),
-            _ => a.cmp(b),
-        }
+        meta_a.cmp(&meta_b).then_with(|| a.cmp(b))
     });
 
     let excess = files.len() - max_files;
@@ -607,14 +603,11 @@ pub fn clean_all_logs(dir: &Path, max_files: usize, dry_run: bool) -> CleanRepor
         let total = files.len();
         report.total_scanned += total;
 
-        // Sort by file modification time (oldest first)
+        // Sort by file modification time with path tie-breaker (oldest first)
         files.sort_by(|a, b| {
             let meta_a = a.metadata().and_then(|m| m.modified()).ok();
             let meta_b = b.metadata().and_then(|m| m.modified()).ok();
-            match (meta_a, meta_b) {
-                (Some(ta), Some(tb)) => ta.cmp(&tb),
-                _ => a.cmp(b),
-            }
+            meta_a.cmp(&meta_b).then_with(|| a.cmp(b))
         });
 
         let (to_delete, to_keep) = if files.len() > max_files {

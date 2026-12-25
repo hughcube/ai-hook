@@ -196,6 +196,30 @@ impl GuiDialog {
         DialogResult::Error
     }
 
+    /// Waits for a dialog child process with a Rust-side watchdog deadline so a
+    /// wedged helper (AV scan, frozen display server) cannot block indefinitely.
+    fn wait_with_watchdog(
+        mut child: std::process::Child,
+        timeout_sec: u32,
+    ) -> std::result::Result<std::process::ExitStatus, ()> {
+        let budget = std::time::Duration::from_secs(u64::from(timeout_sec).saturating_add(15));
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
     #[cfg(target_os = "windows")]
     fn prompt_windows_wpf(
         title: &str,
@@ -204,32 +228,28 @@ impl GuiDialog {
         agent: &str,
         timeout_sec: u32,
     ) -> DialogResult {
-        // The dialog content travels through the child's environment block,
-        // which Windows caps at ~32,767 characters for ALL variables combined.
-        // A rule reason can reach the 10k-char hook limit on its own, so
-        // passing it through verbatim could make the powershell spawn fail —
-        // turning the confirm into a silent deny with no dialog at all. Values
-        // are truncated for DISPLAY here only; the decision JSON sent to the
-        // host is built by the caller and never passes through the environment.
         const MAX_TITLE_CHARS: usize = 200;
         const MAX_TEXT_CHARS: usize = 6000;
-        let truncate = |s: &str, max: usize| -> String {
-            if s.chars().count() <= max {
-                s.to_string()
+        let sanitize = |s: &str, max: usize| -> String {
+            let cleaned: String = s.chars().filter(|&c| c != '\0').collect();
+            if cleaned.chars().count() <= max {
+                cleaned
             } else {
-                let mut clipped: String = s.chars().take(max).collect();
+                let mut clipped: String = cleaned.chars().take(max).collect();
                 clipped.push_str("\n…(truncated/截断)");
                 clipped
             }
         };
-        let title = truncate(title, MAX_TITLE_CHARS);
-        let reason = truncate(reason, MAX_TEXT_CHARS);
-        let command = truncate(command, MAX_TEXT_CHARS);
+        let title = sanitize(title, MAX_TITLE_CHARS);
+        let reason = sanitize(reason, MAX_TEXT_CHARS);
+        let command = sanitize(command, MAX_TEXT_CHARS);
+        let agent = sanitize(agent, 80);
         let ps_script = r###"
             param()
             # 0. Fast-bail in non-interactive environment (Session 0 or headless service)
+            # Exit code 99 signals non-interactive/error (distinct from user actions 10..13).
             if (-not [Environment]::UserInteractive) {
-                exit 1
+                exit 99
             }
             Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
@@ -317,10 +337,13 @@ impl GuiDialog {
                 $ReasonNoneFb
             }
 
-            $safeTitle = [System.Security.SecurityElement]::Escape($Title)
-            $safeReason = [System.Security.SecurityElement]::Escape($effectiveReason)
-            $safeCmd = [System.Security.SecurityElement]::Escape($Command)
-            $safeAgent = [System.Security.SecurityElement]::Escape($Agent)
+            function Escape-XamlAttr([string]$v) {
+                $e = [System.Security.SecurityElement]::Escape($v)
+                if ($e.StartsWith("{")) { return "{}" + $e }
+                return $e
+            }
+            $safeTitle = Escape-XamlAttr $Title
+            $safeAgent = Escape-XamlAttr $Agent
 
             # 4. Adaptive Modern Card XAML
             $xaml = @"
@@ -492,26 +515,27 @@ impl GuiDialog {
                 }
             }
 
-            # Exit codes: 0 = Approved, 1 = Denied, 2 = Esc/Closed, 3 = TimedOut
-            $result = 2
+            # Dedicated exit codes so PowerShell runtime failures (exit 1) never
+            # masquerade as user denial: 10=Approved, 11=Denied, 12=Esc/Closed, 13=TimedOut
+            $result = 12
 
             $btnAllow.Add_Click({
-                $script:result = 0
+                $script:result = 10
                 $win.Close()
             })
 
             $btnDeny.Add_Click({
-                $script:result = 1
+                $script:result = 11
                 $win.Close()
             })
 
             $win.Add_PreviewKeyDown({
                 param($s, $e)
                 if ($e.Key -eq [System.Windows.Input.Key]::Escape) {
-                    $script:result = 2
+                    $script:result = 12
                     $win.Close()
                 } elseif ($e.Key -eq [System.Windows.Input.Key]::Enter) {
-                    $script:result = 0
+                    $script:result = 10
                     $win.Close()
                 }
             })
@@ -551,7 +575,7 @@ impl GuiDialog {
                 $txtCountdown.Text = $CountdownFmt -f $script:remaining
                 if ($script:remaining -le 0) {
                     $timer.Stop()
-                    $script:result = 3
+                    $script:result = 13
                     $win.Close()
                 }
             })
@@ -562,7 +586,7 @@ impl GuiDialog {
             exit $result
         "###;
 
-        let status = Command::new("powershell.exe")
+        let child = Command::new("powershell.exe")
             .arg("-NoProfile")
             .arg("-NonInteractive")
             .arg("-ExecutionPolicy")
@@ -575,7 +599,7 @@ impl GuiDialog {
             .env("AI_HOOK_DLG_TITLE", title.as_str())
             .env("AI_HOOK_DLG_REASON", reason.as_str())
             .env("AI_HOOK_DLG_CMD", command.as_str())
-            .env("AI_HOOK_DLG_AGENT", agent)
+            .env("AI_HOOK_DLG_AGENT", agent.as_str())
             .env("AI_HOOK_DLG_TIMEOUT", timeout_sec.to_string())
             .env(
                 "AI_HOOK_DLG_LANG",
@@ -585,41 +609,36 @@ impl GuiDialog {
                     "en"
                 },
             )
-            .status();
+            .spawn();
 
-        match status {
-            Ok(s) => match s.code() {
-                Some(0) => DialogResult::Approved,
-                Some(1) => DialogResult::Denied,
-                Some(2) => DialogResult::EscCancelled,
-                Some(3) => DialogResult::TimedOut,
+        match child
+            .ok()
+            .and_then(|c| Self::wait_with_watchdog(c, timeout_sec).ok())
+        {
+            Some(s) => match s.code() {
+                Some(10) => DialogResult::Approved,
+                Some(11) => DialogResult::Denied,
+                Some(12) => DialogResult::EscCancelled,
+                Some(13) => DialogResult::TimedOut,
                 _ => DialogResult::Error,
             },
-            Err(_) => DialogResult::Error,
+            None => DialogResult::Error,
         }
     }
 
     #[cfg(target_os = "macos")]
     fn prompt_macos_native(title: &str, body: &str, timeout_sec: u32) -> DialogResult {
-        // Escape the text for embedding inside an AppleScript string literal.
-        // Backslash MUST be escaped before quotes: a raw '\' followed by '"'
-        // would otherwise close the string early and inject AppleScript code
-        // (title/command originate from rules or the agent, not from us).
-        // Newlines/tabs must become the two-character escapes `\n`/`\t`:
-        // AppleScript string literals cannot span lines, so a raw newline
-        // (common in multi-line commands) would abort the script, the dialog
-        // would never appear and every confirm would silently degrade to deny.
-        fn apple_escape(s: &str) -> String {
-            s.replace('\\', "\\\\")
+        fn apple_escape(s: &str, max_chars: usize) -> String {
+            let cleaned: String = s.chars().filter(|&c| c != '\0').take(max_chars).collect();
+            cleaned
+                .replace('\\', "\\\\")
                 .replace('"', "\\\"")
                 .replace("\r\n", "\\n")
                 .replace(['\n', '\r'], "\\n")
                 .replace('\t', "\\t")
         }
-        let clean_title = apple_escape(title);
-        let clean_body = apple_escape(body);
-        // Strings come from the centralized message table (M011 gate title,
-        // M013 timeout note, AllowWord/DenyWord button labels).
+        let clean_title = apple_escape(title, 200);
+        let clean_body = apple_escape(body, 6000);
         let gate_title = t(Msg::M011);
         let timeout_hint = tf(Msg::M013, &[&timeout_sec.to_string()]);
         let allow_label = t(Msg::AllowWord);
@@ -638,72 +657,110 @@ impl GuiDialog {
             timeout_sec
         );
 
-        let output = Command::new("osascript").arg("-e").arg(&script).output();
+        let Ok(mut child) = Command::new("osascript")
+            .arg("-e")
+            .arg(&script)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return DialogResult::Error;
+        };
 
-        match output {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if stdout.contains("gave up:true") {
-                    DialogResult::TimedOut
-                } else if stdout.contains(expected.as_str()) {
-                    DialogResult::Approved
-                } else if stdout.contains(&format!("button returned:{}", deny_label)) {
-                    DialogResult::Denied
-                } else if stderr.contains("User canceled") || out.status.code() == Some(1) {
-                    DialogResult::EscCancelled
-                } else {
-                    DialogResult::Denied
-                }
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let out_h = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut p) = stdout_pipe {
+                use std::io::Read;
+                let _ = p.read_to_string(&mut s);
             }
-            Err(_) => DialogResult::Error,
+            s
+        });
+        let err_h = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut p) = stderr_pipe {
+                use std::io::Read;
+                let _ = p.read_to_string(&mut s);
+            }
+            s
+        });
+
+        let Ok(status) = Self::wait_with_watchdog(child, timeout_sec) else {
+            return DialogResult::Error;
+        };
+        let stdout = out_h.join().unwrap_or_default();
+        let stderr = err_h.join().unwrap_or_default();
+
+        if stdout.contains("gave up:true") {
+            DialogResult::TimedOut
+        } else if stdout.contains(expected.as_str()) {
+            DialogResult::Approved
+        } else if stdout.contains(&format!("button returned:{}", deny_label)) {
+            DialogResult::Denied
+        } else if stderr.contains("User canceled") || stderr.contains("(-128)") {
+            DialogResult::EscCancelled
+        } else if stderr.contains("No user interaction allowed") || !status.success() {
+            DialogResult::Error
+        } else {
+            DialogResult::Denied
         }
     }
 
     #[cfg(target_os = "linux")]
     fn prompt_linux_native(title: &str, body: &str, timeout_sec: u32) -> DialogResult {
+        let clean = |s: &str, max: usize| -> String {
+            s.chars().filter(|&c| c != '\0').take(max).collect()
+        };
+        let title = clean(title, 200);
+        let body = clean(body, 6000);
         let gate_title = t(Msg::M011);
         let question = format!("{}\n\n{}", body, t(Msg::M012));
         let timeout_note = tf(Msg::M013, &[&timeout_sec.to_string()]);
 
-        // Try zenity modern GTK dialog first
-        let status = Command::new("zenity")
+        // Try zenity modern GTK dialog first; `--no-markup` prevents Pango XML
+        // parse errors on commands containing `&&`, `<`, or `>`.
+        if let Ok(child) = Command::new("zenity")
             .arg("--question")
+            .arg("--no-markup")
             .arg(format!("--title={}: {}", gate_title, title))
             .arg(format!("--text={}\n\n{}", question, timeout_note))
             .arg(format!("--timeout={}", timeout_sec))
             .arg("--default-cancel")
-            .status();
-
-        if let Ok(s) = status {
-            return match s.code() {
-                Some(0) => DialogResult::Approved,
-                Some(5) => DialogResult::TimedOut,
-                Some(1) => DialogResult::Denied,
-                _ => DialogResult::Denied,
-            };
+            .spawn()
+            && let Ok(s) = Self::wait_with_watchdog(child, timeout_sec)
+        {
+            match s.code() {
+                Some(0) => return DialogResult::Approved,
+                Some(5) => return DialogResult::TimedOut,
+                Some(1) => return DialogResult::Denied,
+                _ => {
+                    // Exit 255 / non-standard code (e.g. missing DISPLAY) -> fall through
+                }
+            }
         }
 
-        // kdialog has no CLI timeout; wrap it with coreutils `timeout` so the
-        // "auto-reject after N seconds" contract holds on every platform.
-        // If `timeout` is unavailable the spawn fails -> false (deny), which is
-        // the safe direction.
-        let kdialog_status = Command::new("timeout")
+        // kdialog fallback with Rust-side watchdog as well as coreutils `timeout`.
+        let kdialog_child = Command::new("timeout")
             .arg(timeout_sec.to_string())
             .arg("kdialog")
             .arg("--title")
             .arg(gate_title)
             .arg("--yesno")
             .arg(format!("{}\n\n{}", question, timeout_note))
-            .status();
+            .spawn();
 
-        match kdialog_status {
-            Ok(s) => match s.code() {
+        match kdialog_child
+            .ok()
+            .and_then(|c| Self::wait_with_watchdog(c, timeout_sec).ok())
+        {
+            Some(s) => match s.code() {
                 Some(0) => DialogResult::Approved,
+                Some(1) => DialogResult::Denied,
                 Some(124) => DialogResult::TimedOut,
-                _ => DialogResult::Denied,
+                _ => DialogResult::Error,
             },
-            Err(_) => DialogResult::Error,
+            None => DialogResult::Error,
         }
     }
 }

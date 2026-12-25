@@ -15,6 +15,10 @@ pub enum Platform {
     /// Reached through a community bridge (opencode-claude-hooks) that
     /// forwards Claude-Code-shaped envelopes to a child process.
     OpenCode,
+    /// Octop self-hosted AI agent server (`kind: hook` plugin middleware
+    /// forwarding envelopes to `ai-hook --no-gui` with `host: "octop"` /
+    /// `OCTOP_HOOK=1` and routing `ask` into Octop's HITL approval flow).
+    Octop,
     Generic,
 }
 
@@ -28,6 +32,7 @@ impl std::fmt::Display for Platform {
             Platform::WorkBuddy => write!(f, "workbuddy"),
             Platform::Gemini => write!(f, "gemini"),
             Platform::OpenCode => write!(f, "opencode"),
+            Platform::Octop => write!(f, "octop"),
             Platform::Generic => write!(f, "generic"),
         }
     }
@@ -336,50 +341,75 @@ const GEMINI_EVENTS: &[&str] = &[
 /// content (e.g. a Bash command containing the word "codebuddy") flip the
 /// detected platform, so it is not done.
 fn detect_cc_family(val: &serde_json::Value, _raw_json: &str) -> Platform {
+    let event_name = get_str(val, &["hook_event_name", "hookEventName", "event"]);
+
     // `turn_id` is a documented Codex-only extension. `turnId` is accepted too
     // so the platform verdict and the `is_codex` yolo check in `parse` below
     // can never disagree about the same payload.
     if val.get("turn_id").is_some() || val.get("turnId").is_some() {
         return Platform::Codex;
     }
-    if let Some(name) = val.get("hook_event_name").and_then(|v| v.as_str())
+    if let Some(name) = event_name
         && GEMINI_EVENTS.contains(&name)
     {
         return Platform::Gemini;
     }
-    // Gemini CLI 的 base input schema(官方 hooks/reference)带 `timestamp`
-    // (ISO 8601),这是 Gemini 独有的公共字段 —— CC / Codex / CodeBuddy /
-    // Antigravity 的公共输入里都没有。它补上了事件名速查覆盖不到的
-    // `SessionStart` / `SessionEnd` / `Notification`(这三个与 Claude 家族
-    // 同名,无法靠名字区分);缺了它,Gemini 的会话级事件在没有
-    // transcript_path 可嗅探时会被误判成 claude_code,从而用错能力矩阵。
-    if val.get("hook_event_name").is_some() && val.get("timestamp").is_some() {
-        return Platform::Gemini;
-    }
+    // Explicit host identity markers must take precedence over heuristic field
+    // sniffing (`timestamp`), otherwise a bridge payload carrying an audit
+    // timestamp would be misclassified as Gemini.
     // OpenCode V2 (agents-bridge) marks its hook invocations via OPENCODE_COMPAT=1.
     // Note: do NOT sniff ambient `OPENCODE=1`, because OpenCode sets `OPENCODE=1`
-    // in every child terminal shell (which would misclassify Claude Code / Codex
-    // or tests launched inside an OpenCode terminal as OpenCode).
+    // in every child terminal shell.
     if env_flag_true("OPENCODE_COMPAT") {
         return Platform::OpenCode;
     }
-    // Transcript path sniff (host-controlled; see the function doc).
+    // Octop `kind: hook` bridge explicitly marks invocations via payload
+    // `"host": "octop"` or child-only `OCTOP_HOOK=1`. Do NOT sniff ambient
+    // `OCTOP_HOME` / `OCTOP_SERVICE_MODE` because child shells spawned by
+    // Octop inherit them.
+    if get_str(val, &["host"]).is_some_and(|h| h.eq_ignore_ascii_case("octop"))
+        || env_flag_true("OCTOP_HOOK")
+    {
+        return Platform::Octop;
+    }
+    // Gemini CLI 的 base input schema(官方 hooks/reference)带 `timestamp`
+    // (ISO 8601),这是 Gemini 独有的公共字段 —— CC / Codex / CodeBuddy /
+    // Antigravity 的公共输入里都没有。它补上了事件名速查覆盖不到的
+    // `SessionStart` / `SessionEnd` / `Notification`。
+    if event_name.is_some() && val.get("timestamp").is_some() {
+        return Platform::Gemini;
+    }
+    // Transcript path sniff (host-controlled). Anchor on directory boundaries
+    // and prefer the earliest host-config directory in the path so that a
+    // project directory named "workbuddy-tools" under `~/.claude/projects/`
+    // cannot hijack Claude Code detection.
     if let Some(tp) = get_str(val, &["transcript_path", "transcriptPath"]) {
-        let tp = tp.to_ascii_lowercase();
-        if tp.contains("workbuddy") {
+        let norm = tp.replace('\\', "/").to_ascii_lowercase();
+        let padded = format!("/{norm}");
+        if padded.contains("/.gemini/antigravity-cli/") {
+            return Platform::Antigravity;
+        }
+        let candidates: [(&str, Platform); 6] = [
+            ("/.claude/", Platform::ClaudeCode),
+            ("/.codex/", Platform::Codex),
+            ("/.workbuddy/", Platform::WorkBuddy),
+            ("/.codebuddy/", Platform::CodeBuddy),
+            ("/.gemini/", Platform::Gemini),
+            ("/.octop/", Platform::Octop),
+        ];
+        if let Some((_, best)) = candidates
+            .iter()
+            .filter_map(|(needle, plat)| padded.find(needle).map(|pos| (pos, *plat)))
+            .min_by_key(|(pos, _)| *pos)
+        {
+            return best;
+        }
+        // Fallback for non-dot directory names only when no canonical dot-dir matched.
+        if padded.contains("/workbuddy/") {
             return Platform::WorkBuddy;
         }
-        if tp.contains("codebuddy") {
+        if padded.contains("/codebuddy/") {
             return Platform::CodeBuddy;
-        }
-        if tp.contains(".claude") {
-            return Platform::ClaudeCode;
-        }
-        if tp.contains(".codex") {
-            return Platform::Codex;
-        }
-        if tp.contains(".gemini") {
-            return Platform::Gemini;
         }
     }
 
@@ -455,17 +485,35 @@ fn permission_mode_is_yolo(mode: &str) -> bool {
 /// are absent, so a Gemini CLI or Claude Code payload (which always carries
 /// `hook_event_name`) is never misclassified.
 fn is_antigravity_envelope(val: &serde_json::Value) -> bool {
-    if val.get("toolCall").is_some() {
-        return true;
+    // Payloads carrying explicit non-Antigravity host / CC-family markers must
+    // never be hijacked into the Antigravity branch.
+    //
+    // IMPORTANT: Modern Antigravity CLI payloads DO include `hookEventName`
+    // (e.g. `"PreToolUse"` / `"Stop"`) and legacy harnesses include `event`
+    // alongside `toolCall` / `conversationId`, while Antigravity never sends
+    // snake_case `hook_event_name` or `tool_input` / `tool_name` / `turn_id` /
+    // `host`. Therefore `hookEventName` and `event` MUST NOT disqualify an
+    // Antigravity envelope (except Gemini-only event names like `BeforeTool`).
+    let has_cc_or_explicit_host_marker = val.get("host").is_some()
+        || val.get("turn_id").is_some()
+        || val.get("turnId").is_some()
+        || val.get("hook_event_name").is_some()
+        || val.get("tool_input").is_some()
+        || val.get("toolInput").is_some()
+        || val.get("tool_args").is_some()
+        || val.get("toolArgs").is_some()
+        || val.get("tool_name").is_some()
+        || val.get("toolName").is_some();
+
+    if has_cc_or_explicit_host_marker {
+        return false;
     }
-    val.get("conversationId").is_some()
-        && val.get("hook_event_name").is_none()
-        && val.get("tool_input").is_none()
-        && val.get("toolInput").is_none()
-        && val.get("tool_args").is_none()
-        && val.get("toolArgs").is_none()
-        && val.get("tool_name").is_none()
-        && val.get("toolName").is_none()
+    if let Some(ev) = get_str(val, &["hookEventName", "event"])
+        && GEMINI_EVENTS.contains(&ev)
+    {
+        return false;
+    }
+    val.get("toolCall").is_some() || val.get("conversationId").is_some()
 }
 
 /// True for hosts that mirror the Claude Code envelope
@@ -490,6 +538,7 @@ pub fn is_supported_command_tool(name: &str) -> bool {
         "bash"
             | "sh"
             | "zsh"
+            | "execute"
             | "run_command"
             | "run_shell_command"
             | "run-shell-command"
@@ -864,8 +913,9 @@ fn normalize_semantics(
         "delete" | "delete_file" | "remove_file" | "rm" | "remove" | "unlink" | "unlink_file" => {
             FileAction::Delete
         }
-        // List directory ("list_directory" is Gemini CLI's registered name)
-        "list_dir" | "list_directory" | "list" | "read_dir" => FileAction::List,
+        // List directory ("list_directory" is Gemini CLI's registered name;
+        // "ls" is Octop / deepagents' filesystem tool name)
+        "list_dir" | "list_directory" | "list" | "read_dir" | "ls" => FileAction::List,
         _ => return Normalized::default(), // not a tool we model
     };
     let path = get_str(args, path_keys).map(str::to_string);
@@ -968,9 +1018,13 @@ fn detect_antigravity_parent_yolo() -> bool {
                 &mut ret_len,
             );
 
-            if !is_first {
+            if !is_first && !current_handle.is_null() {
                 CloseHandle(current_handle);
             }
+            // Clear immediately so any `break` below never double-closes the
+            // already-closed handle (which on Windows races with other threads
+            // reusing the handle value and causes spurious ERROR_INVALID_HANDLE).
+            current_handle = std::ptr::null_mut();
             is_first = false;
 
             if status != 0 || pbi.inherited_from_unique_process_id == 0 {
@@ -1058,7 +1112,7 @@ fn detect_antigravity_parent_yolo() -> bool {
             current_handle = parent_handle;
         }
 
-        if !is_first {
+        if !is_first && !current_handle.is_null() {
             CloseHandle(current_handle);
         }
 
@@ -1524,6 +1578,10 @@ impl HookContext {
             // with no permission channel the bridge rejects fail-closed, so a
             // returned ask is never silently allowed.
             Platform::OpenCode => true,
+            // Octop hook middleware routes `permissionDecision:"ask"` into
+            // LangGraph `interrupt(hitl_request)` (Web dashboard / WeCom card /
+            // IM text approval), and rejects fail-closed on denial/missing decision.
+            Platform::Octop => true,
             Platform::Antigravity => !self.is_yolo,
             Platform::Gemini | Platform::Generic => false,
         }

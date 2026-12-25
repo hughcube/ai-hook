@@ -57,7 +57,7 @@ fn chinese_tutorial_body() -> String {
 二、ctx —— 一次调用的完整归一化视图(唯一 schema,无别名)
 --------------------------------------------------------------------------------
   {
-    platform: "claude_code"|"codex"|"antigravity"|"codebuddy"|"workbuddy"|"gemini"|"opencode"|"generic", // 检测到的宿主
+    platform: "claude_code"|"codex"|"antigravity"|"codebuddy"|"workbuddy"|"gemini"|"opencode"|"octop"|"generic", // 检测到的宿主
     event:  "PreToolUse"|"PostToolUse"|"UserPromptSubmit"|"Stop"|"SessionStart"|…,
             // 规范化事件名,跨宿主一致:Gemini 的 AfterTool/BeforeAgent 会归一为
             // PostToolUse/UserPromptSubmit,规则写一次处处成立
@@ -77,27 +77,34 @@ fn chinese_tutorial_body() -> String {
     command:{          // 深度命令语义解析对象(DCG 抽象),仅命令类工具非空;
                        // 别名 ctx.action 保持向后兼容
       raw: string,     // 完整原始命令文本(推荐优先使用)
+      normalized: string, // 剥离 sudo/env/nohup 等包装器后的命令
+      executable: string, // 主可执行程序名(小写 basename)
+      subcommand: string|null, // 子命令(git/docker/kubectl 等)
+      sink: string|null,  // 管道末端程序名(如 echo ... | psql → "psql")
+      executableText: string, // 掩码掉纯数据与注释后的可执行视图
+      executables: string[], // 复合命令/管道/子壳/解包后的全部程序名集合
+      unwrapped: [{ interpreter, code }], // 提取的内联/管道/SSH/容器执行载荷
       segments: [      // 语义分段数组(深度分词与管道/代码解包)
         {
           raw: string,            // 分段命令文本
-          program: string,        // 执行程序名(如 "mysql", "rm", "git")
+          executable: string,     // 执行程序名(别名 program)
+          subcommand: string|null,// 子命令
           args: string[],         // 参数列表
           flags: string[],        // 选项标志列表
           virtualCwd: string,     // 该段虚拟工作目录(自动追踪前序 cd 路径转移)
-          operandTarget: string?, // 结合 virtualCwd 解析的操作数目标路径
-          code: string?,          // 提取的内联代码或管道输入代码(如 -e/-c)
-          db: {                   // 数据库语义上下文(仅数据库客户端存在)
-            engine: "mysql"|"postgresql"|"sqlite"|"clickhouse",
-            query: string?,       // 执行的 SQL 语句文本
-            isReadOnly: bool,     // 纯只读判定(多语句分号切割 Fail-Closed 否决)
-            target: { host, port, user, database } // 连接目标与账号
-          }?
+          resolvedTargets: string[], // 结合 virtualCwd 解析的全部目标路径
+          operandTarget: string?, // 首个解析目标路径
+          unwrapped: [{ interpreter, code }], // 该段提取的内联或管道代码(含 SQL/Redis)
+          code: string?           // 首个解包代码文本快捷属性
         }
       ],
-      db: object|null, // 首个数据库分段的 db 上下文快捷引用
-      find: function(prog) // 按程序名快速检索分段的辅助方法
+      targets: function(...progs), // 是否命中任意指定程序名
+      hasFlag: function(...flags), // 是否包含指定命令行旗标
+      find: function(prog),        // 按程序名快速检索分段数组
+      isSearch: function(),        // 纯只读搜索/Fail-Closed SQL 只读判定
+      isGitCommit: function()      // 是否包含 git commit
     } | null,
-    file:   { path: string|null, action: "read"|"write"|"edit"|"delete"|"list" } | null,
+    file:   { path: string|null, paths: string[], action: "read"|"write"|"edit"|"delete"|"list" } | null,
             // 仅文件类工具;action 由工具名归一(Read→read, Write→write,
             // Edit/apply_patch→edit, Delete→delete, list_dir→list)。
             // Codex apply_patch 的目标路径由引擎从 patch 文本提取,
@@ -334,7 +341,7 @@ fn chinese_tutorial_body() -> String {
   ai-hook test <命令> <rules…>      单条命令过所有规则,显示每规则决策、耗时与
                                     宿主真实输出 JSON;--platform 指定模拟宿主
                                     (默认 claude_code,可选 codex/codebuddy/
-                                    workbuddy/gemini/antigravity/opencode)
+                                    workbuddy/gemini/antigravity/opencode/octop)
   ai-hook bench -i 1000 -c <命令>   压测
   ai-hook list [<rules…>]           列出实际加载的规则
   ai-hook clean [-n 14] [--dry-run] 主动清理历史日志文件(每类日志默认保留最新 14 个文件;
@@ -421,7 +428,7 @@ I. What it is / when it runs / when it does not
 II. ctx — one normalized view of an invocation (single schema, no aliases)
 --------------------------------------------------------------------------------
   {
-    platform: "claude_code"|"codex"|"antigravity"|"codebuddy"|"workbuddy"|"gemini"|"opencode"|"generic", // detected host
+    platform: "claude_code"|"codex"|"antigravity"|"codebuddy"|"workbuddy"|"gemini"|"opencode"|"octop"|"generic", // detected host
     event:  "PreToolUse"|"PostToolUse"|"UserPromptSubmit"|"Stop"|"SessionStart"|…,
             // canonical event name, identical across hosts: Gemini's
             // AfterTool/BeforeAgent fold into PostToolUse/UserPromptSubmit so a
@@ -442,27 +449,34 @@ II. ctx — one normalized view of an invocation (single schema, no aliases)
     command:{           // deep semantic command object (DCG abstraction);
                         // alias ctx.action for backward compatibility
       raw: string,      // raw command text (recommended)
+      normalized: string, // command after stripping sudo/env/nohup wrappers
+      executable: string, // primary executable basename (lowercase)
+      subcommand: string|null, // CLI subcommand (git/docker/kubectl/...)
+      sink: string|null,  // pipeline sink executable (e.g. `echo ... | psql` -> "psql")
+      executableText: string, // syntax-masked command text (data/comments masked)
+      executables: string[], // all unique executables across segments & unwrapped payloads
+      unwrapped: [{ interpreter, code }], // extracted inline/piped/ssh/container payloads
       segments: [       // semantic segment array (tokenization & pipeline/code unpacking)
         {
           raw: string,            // segment text
-          program: string,        // executable name (e.g. "mysql", "rm", "git")
+          executable: string,     // executable name (alias: program)
+          subcommand: string|null,// CLI subcommand
           args: string[],         // argument list
           flags: string[],        // option flags
           virtualCwd: string,     // virtual CWD (tracks prior `cd` path shifts)
-          operandTarget: string?, // operand target resolved against virtualCwd
-          code: string?,          // unpacked inline code or piped payload (-e/-c)
-          db: {                   // database semantic context (DB clients only)
-            engine: "mysql"|"postgresql"|"sqlite"|"clickhouse",
-            query: string?,       // SQL text
-            isReadOnly: bool,     // read-only verdict (Fail-Closed on any non-read)
-            target: { host, port, user, database } // connection target
-          }?
+          resolvedTargets: string[], // all operand paths resolved against virtualCwd
+          operandTarget: string?, // first resolved operand path
+          unwrapped: [{ interpreter, code }], // unpacked inline/piped payloads (SQL/Redis/...)
+          code: string?           // shorthand for first unwrapped code payload
         }
       ],
-      db: object|null,  // shorthand reference to the first database segment
-      find: function(prog) // helper to find segment by program name
+      targets: function(...progs), // checks whether any listed program is invoked
+      hasFlag: function(...flags), // checks whether any listed flag is present
+      find: function(prog),        // returns matching segments by program name
+      isSearch: function(),        // true when purely read-only (incl. Fail-Closed SQL check)
+      isGitCommit: function()      // true when invoking git commit
     } | null,
-    file:   { path: string|null, action: "read"|"write"|"edit"|"delete"|"list" } | null,
+    file:   { path: string|null, paths: string[], action: "read"|"write"|"edit"|"delete"|"list" } | null,
             // file tools only; action normalized from tool name
             // (Read→read, Write→write, Edit/apply_patch→edit, Delete→delete, list_dir→list).
             // Codex apply_patch targets are extracted from the patch text by
@@ -748,7 +762,7 @@ VII. Debug & operations
                                      host JSON. --platform picks the simulated
                                      host (default claude_code; also codex /
                                      codebuddy / workbuddy / gemini /
-                                     antigravity / opencode)
+                                     antigravity / opencode / octop)
   ai-hook bench -i 1000 -c <command> benchmark
   ai-hook list [<rules…>]            show actually loaded rules
   ai-hook clean [-n 14] [--dry-run]  actively clean and prune historical log files

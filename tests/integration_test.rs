@@ -106,7 +106,9 @@ fn test_fast_path_blocks_injection_and_boundary_abuse() {
         );
     }
 
-    // Genuinely benign single commands still hit the fast path.
+    // Genuinely benign non-file-reading commands still hit the fast path.
+    // (`cat`/`head`/`tail` are intentionally routed to JS rules so shell escapes
+    // and globs cannot bypass secret-read rules.)
     let benign = [
         "git status",
         "git status --short",
@@ -119,9 +121,6 @@ fn test_fast_path_blocks_injection_and_boundary_abuse() {
         "echo hello world",
         "which cargo",
         "where python",
-        "cat package.json",
-        "head -20 README.md",
-        "tail -5 /var/log/syslog",
     ];
     for cmd in benign {
         assert_eq!(
@@ -2253,18 +2252,18 @@ fn fast_path_does_not_bypass_secret_reads() {
         );
     }
 
-    // 普通只读命令仍应命中快速通道，不能被误伤。
+    // 非任意文件读取的普通只读命令仍应命中快速通道，而 cat/head/tail 统一走规则引擎。
     let plain = HookContext::parse(
         &serde_json::json!({
             "hook_event_name":"PreToolUse",
             "tool_name":"Bash",
-            "tool_input":{"command":"cat README.md"}
+            "tool_input":{"command":"ls -la"}
         })
         .to_string(),
     );
     assert!(
         check_fast_path(&plain).is_some(),
-        "普通 cat 仍应命中快速通道"
+        "普通 ls 仍应命中快速通道"
     );
 }
 
@@ -2335,8 +2334,8 @@ fn fast_path_blocks_bulk_secret_channels() {
         );
     }
 
-    // 普通环境变量与普通路径不得被新 token 误伤。
-    for cmd in ["echo $HOME", "echo %PATH%", "cat package.json"] {
+    // 普通环境变量与非读盘只读命令不得被新 token 误伤。
+    for cmd in ["echo $HOME", "echo %PATH%", "ls package.json"] {
         let ctx = ctx_for(cmd);
         assert!(
             check_fast_path(&ctx).is_some(),
@@ -4302,10 +4301,27 @@ fn install_refuses_duplicate_and_replaces_path_copy_in_place() {
         installed.exists(),
         "the PATH copy must still exist after a forced install"
     );
-    let ver = Command::new(&installed)
-        .arg("--version")
-        .output()
-        .expect("replaced binary should execute");
+    // Windows Defender / AV 实时扫描刚替换的临时 exe 时偶发瞬时 PermissionDenied (code 5 / 32)，
+    // 给自检留短暂重试窗口以消除 Windows Runner 偶发抖动。
+    let mut ver_res = None;
+    for attempt in 0..8 {
+        match Command::new(&installed).arg("--version").output() {
+            Ok(out) => {
+                ver_res = Some(out);
+                break;
+            }
+            Err(e)
+                if attempt < 7
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(5)
+                        || e.raw_os_error() == Some(32)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Err(e) => panic!("replaced binary should execute: {e:?}"),
+        }
+    }
+    let ver = ver_res.expect("replaced binary should execute");
     assert!(ver.status.success());
     assert!(String::from_utf8_lossy(&ver.stdout).contains("ai-hook"));
 

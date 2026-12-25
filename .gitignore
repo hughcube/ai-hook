@@ -10,3 +10,5 @@ docs/*
 bench_tmp/
 *.html
 docs/
+__pycache__/
+*.pyc

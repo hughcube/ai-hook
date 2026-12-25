@@ -264,22 +264,29 @@ fn fetch_expected_checksum(
         match req.call() {
             Ok(resp) => {
                 let mut text = String::new();
-                if resp
+                match resp
                     .into_reader()
                     .take(MAX_CHECKSUM_FILE_BYTES)
                     .read_to_string(&mut text)
-                    .is_ok()
                 {
-                    // sha256sum writes "<hash>  <name>"; a leading '*' marks binary mode.
-                    for line in text.lines() {
-                        let mut parts = line.split_whitespace();
-                        let hash = parts.next().unwrap_or("");
-                        let name = parts.next().unwrap_or("").trim_start_matches('*');
-                        if name == asset_name && hash.len() == 64 {
-                            return Ok(hash.to_ascii_lowercase());
+                    Ok(_) => {
+                        // sha256sum writes "<hash>  <name>"; a leading '*' marks binary mode.
+                        for line in text.lines() {
+                            let mut parts = line.split_whitespace();
+                            let hash = parts.next().unwrap_or("");
+                            let name = parts.next().unwrap_or("").trim_start_matches('*');
+                            if name == asset_name && hash.len() == 64 {
+                                return Ok(hash.to_ascii_lowercase());
+                            }
+                        }
+                        return Err(tf(Msg::M141, &[&asset_name]));
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                        if attempt < 3 {
+                            std::thread::sleep(Duration::from_millis(500 * attempt as u64));
                         }
                     }
-                    return Err(tf(Msg::M141, &[&asset_name]));
                 }
             }
             Err(e) => {
@@ -539,12 +546,19 @@ pub fn handle_update(force: bool, repo: &str) -> Result<(), String> {
         outln!("{}", t(Msg::M143));
     }
 
-    let temp_dir = std::env::temp_dir();
+    // Prefer staging in the executable's own directory so `--version` self-check
+    // succeeds even on hardened servers where `/tmp` is mounted `noexec`.
+    let stage_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok().or(Some(p)))
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|d| crate::install::is_dir_writable(d))
+        .unwrap_or_else(std::env::temp_dir);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let temp_bin_path: PathBuf = temp_dir.join(format!(
+    let temp_bin_path: PathBuf = stage_dir.join(format!(
         "ai-hook-update-{}-{}.tmp",
         std::process::id(),
         nonce
@@ -565,6 +579,9 @@ pub fn handle_update(force: bool, repo: &str) -> Result<(), String> {
 
         for i in 0..zip.len() {
             let mut file = zip.by_index(i).map_err(|e| tf(Msg::M034, &[&e]))?;
+            if !file.is_file() {
+                continue;
+            }
             let name = file.name().map_err(|e| tf(Msg::M034, &[&e]))?.into_owned();
             if name == binary_name
                 || name.ends_with(&format!("/{}", binary_name))
@@ -708,8 +725,11 @@ pub fn handle_update(force: bool, repo: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Cleans up any leftover temporary files or rotated binaries from previous updates.
+/// Cleans up leftover temporary files or rotated binaries from previous updates.
+/// Skips files modified within the last 5 minutes so concurrent `update`/`install`
+/// processes never delete each other's active staging files.
 pub fn clean_old_temp_files(dir: &Path) {
+    const STALE_TEMP_AGE: Duration = Duration::from_secs(300);
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -720,7 +740,15 @@ pub fn clean_old_temp_files(dir: &Path) {
                     || file_name.contains(".tmp")
                     || file_name.contains(".new"))
             {
-                let _ = std::fs::remove_file(&path);
+                let is_recent = path
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age < STALE_TEMP_AGE);
+                if !is_recent {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
     }
@@ -738,8 +766,14 @@ pub fn clean_old_temp_files(dir: &Path) {
 /// On Unix:
 /// Standard copy-and-rename atomic overwrite.
 fn apply_self_replace(new_binary_path: &Path) -> Result<PathBuf, String> {
-    let current_exe = std::env::current_exe()
+    let raw_exe = std::env::current_exe()
         .map_err(|e| format!("无法确定当前正在运行的可执行文件路径: {}", e))?;
+    // Resolve symlinks on Unix so updating through a symlink refreshes the
+    // real binary target instead of replacing the symlink with a regular file.
+    #[cfg(not(windows))]
+    let current_exe = raw_exe.canonicalize().unwrap_or(raw_exe);
+    #[cfg(windows)]
+    let current_exe = raw_exe;
 
     let parent_dir = current_exe
         .parent()

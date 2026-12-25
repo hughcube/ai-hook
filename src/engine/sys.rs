@@ -106,8 +106,8 @@ impl SysContext {
                             return Some(branch_name.to_string());
                         }
                         return Some(ref_path.to_string());
-                    } else if line.len() >= 7 {
-                        return Some(line[..7].to_string());
+                    } else if line.chars().count() >= 7 {
+                        return Some(line.chars().take(7).collect());
                     }
                 }
                 break;
@@ -247,7 +247,7 @@ pub fn create_sys_object<'js>(js_ctx: &Ctx<'js>, sys_ctx: Rc<SysContext>) -> Res
                     opt_input = Some(inp.0);
                 }
                 if let Ok(t) = opt.get::<_, u64>("timeout") {
-                    timeout_ms = t;
+                    timeout_ms = t.clamp(1, 600_000);
                 }
             }
 
@@ -307,31 +307,64 @@ pub fn create_sys_object<'js>(js_ctx: &Ctx<'js>, sys_ctx: Rc<SysContext>) -> Res
                             let _ = stdin.write_all(input_str.as_bytes());
                         });
                     }
-                    // Drain both pipes from threads so a chatty child cannot
-                    // deadlock on a full pipe buffer while we poll for exit.
-                    let stdout_pipe = group_child.inner().stdout.take();
-                    let stderr_pipe = group_child.inner().stderr.take();
-                    let out_handle = std::thread::spawn(move || {
-                        let mut buf = Vec::new();
-                        if let Some(mut p) = stdout_pipe {
-                            use std::io::Read;
-                            let _ = p.read_to_end(&mut buf);
-                        }
-                        buf
-                    });
-                    let err_handle = std::thread::spawn(move || {
-                        let mut buf = Vec::new();
-                        if let Some(mut p) = stderr_pipe {
-                            use std::io::Read;
-                            let _ = p.read_to_end(&mut buf);
-                        }
-                        buf
-                    });
+                    // Drain both pipes from threads with a bounded memory cap
+                    // (8 MiB per stream) so a chatty child cannot OOM us, while
+                    // continuing to drain the pipe to prevent child deadlock.
+                    const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+                    let drain_bounded = |pipe: Option<std::process::ChildStdout>| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let mut buf = Vec::new();
+                            if let Some(mut p) = pipe {
+                                use std::io::Read;
+                                let mut chunk = [0u8; 8192];
+                                loop {
+                                    match p.read(&mut chunk) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            if buf.len() < MAX_CAPTURE_BYTES {
+                                                let take = n.min(MAX_CAPTURE_BYTES - buf.len());
+                                                buf.extend_from_slice(&chunk[..take]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = tx.send(buf);
+                        });
+                        rx
+                    };
+                    let drain_err_bounded = |pipe: Option<std::process::ChildStderr>| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let mut buf = Vec::new();
+                            if let Some(mut p) = pipe {
+                                use std::io::Read;
+                                let mut chunk = [0u8; 8192];
+                                loop {
+                                    match p.read(&mut chunk) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            if buf.len() < MAX_CAPTURE_BYTES {
+                                                let take = n.min(MAX_CAPTURE_BYTES - buf.len());
+                                                buf.extend_from_slice(&chunk[..take]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = tx.send(buf);
+                        });
+                        rx
+                    };
+                    let out_rx = drain_bounded(group_child.inner().stdout.take());
+                    let err_rx = drain_err_bounded(group_child.inner().stderr.take());
 
                     // Poll for exit with a hard deadline; on expiry kill the
                     // whole group (children included) and reap it.
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                    let deadline = std::time::Instant::now()
+                        .checked_add(std::time::Duration::from_millis(timeout_ms))
+                        .unwrap_or_else(std::time::Instant::now);
                     let mut status = group_child.try_wait().ok().flatten();
                     let mut timed_out = false;
                     while status.is_none() {
@@ -345,8 +378,21 @@ pub fn create_sys_object<'js>(js_ctx: &Ctx<'js>, sys_ctx: Rc<SysContext>) -> Res
                         status = group_child.try_wait().ok().flatten();
                     }
 
-                    let stdout_bytes = out_handle.join().unwrap_or_default();
-                    let stderr_bytes = err_handle.join().unwrap_or_default();
+                    // On timeout, bound the wait for reader threads so a rogue
+                    // grandchild that escaped the process group and inherited
+                    // pipe FDs cannot hang `sys.exec` forever.
+                    let (stdout_bytes, stderr_bytes) = if timed_out {
+                        let grace = std::time::Duration::from_millis(250);
+                        (
+                            out_rx.recv_timeout(grace).unwrap_or_default(),
+                            err_rx.recv_timeout(grace).unwrap_or_default(),
+                        )
+                    } else {
+                        (
+                            out_rx.recv().unwrap_or_default(),
+                            err_rx.recv().unwrap_or_default(),
+                        )
+                    };
                     let stderr_text = String::from_utf8_lossy(&stderr_bytes).to_string();
 
                     if timed_out {
@@ -413,7 +459,7 @@ pub fn create_sys_object<'js>(js_ctx: &Ctx<'js>, sys_ctx: Rc<SysContext>) -> Res
 
         if let Some(opt) = options.0 {
             if let Ok(t) = opt.get::<_, u64>("timeout") {
-                timeout_ms = t;
+                timeout_ms = t.clamp(1, 600_000);
             }
             if let Ok(Some(b)) = opt.get::<_, Option<Coerced<String>>>("body") {
                 body_str = Some(b.0);
@@ -427,9 +473,21 @@ pub fn create_sys_object<'js>(js_ctx: &Ctx<'js>, sys_ctx: Rc<SysContext>) -> Res
             }
         }
 
-        let agent = ureq::builder()
-            .timeout(std::time::Duration::from_millis(timeout_ms))
-            .build();
+        let mut agent_builder =
+            ureq::builder().timeout(std::time::Duration::from_millis(timeout_ms));
+        let proxy_url = std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("https_proxy"))
+            .or_else(|_| std::env::var("HTTP_PROXY"))
+            .or_else(|_| std::env::var("http_proxy"))
+            .or_else(|_| std::env::var("ALL_PROXY"))
+            .or_else(|_| std::env::var("all_proxy"));
+        if let Ok(p) = proxy_url
+            && !p.trim().is_empty()
+            && let Ok(proxy) = ureq::Proxy::new(p.trim())
+        {
+            agent_builder = agent_builder.proxy(proxy);
+        }
+        let agent = agent_builder.build();
 
         let mut req = agent.request(method, &url.0);
         for (k, v) in &headers {
@@ -443,6 +501,24 @@ pub fn create_sys_object<'js>(js_ctx: &Ctx<'js>, sys_ctx: Rc<SysContext>) -> Res
             req.call()
         };
 
+        const MAX_HTTP_BODY_BYTES: u64 = 10 * 1024 * 1024;
+        fn read_bounded_body(response: ureq::Response) -> std::result::Result<String, String> {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            response
+                .into_reader()
+                .take(MAX_HTTP_BODY_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("response read error: {e}"))?;
+            if bytes.len() as u64 > MAX_HTTP_BODY_BYTES {
+                return Err(format!(
+                    "response body exceeded {} MiB cap",
+                    MAX_HTTP_BODY_BYTES / (1024 * 1024)
+                ));
+            }
+            String::from_utf8(bytes).map_err(|e| format!("response body is not valid UTF-8: {e}"))
+        }
+
         match resp_result {
             Ok(response) => {
                 let status = response.status();
@@ -452,11 +528,20 @@ pub fn create_sys_object<'js>(js_ctx: &Ctx<'js>, sys_ctx: Rc<SysContext>) -> Res
                         headers_obj.set(name, val)?;
                     }
                 }
-                let body = response.into_string().unwrap_or_default();
-                res_obj.set("status", status)?;
-                res_obj.set("ok", (200..300).contains(&status))?;
-                res_obj.set("headers", headers_obj)?;
-                res_obj.set("body", body)?;
+                match read_bounded_body(response) {
+                    Ok(body) => {
+                        res_obj.set("status", status)?;
+                        res_obj.set("ok", (200..300).contains(&status))?;
+                        res_obj.set("headers", headers_obj)?;
+                        res_obj.set("body", body)?;
+                    }
+                    Err(err_msg) => {
+                        res_obj.set("status", status)?;
+                        res_obj.set("ok", false)?;
+                        res_obj.set("headers", headers_obj)?;
+                        res_obj.set("body", err_msg)?;
+                    }
+                }
             }
             Err(ureq::Error::Status(status, response)) => {
                 let headers_obj = Object::new(ctx)?;
@@ -465,7 +550,7 @@ pub fn create_sys_object<'js>(js_ctx: &Ctx<'js>, sys_ctx: Rc<SysContext>) -> Res
                         headers_obj.set(name, val)?;
                     }
                 }
-                let body = response.into_string().unwrap_or_default();
+                let body = read_bounded_body(response).unwrap_or_else(|e| e);
                 res_obj.set("status", status)?;
                 res_obj.set("ok", false)?;
                 res_obj.set("headers", headers_obj)?;
@@ -511,8 +596,15 @@ pub struct ResolvedCommand {
 }
 
 pub fn resolve_executable(cmd: &str, raw_args: Vec<String>, cwd: &Path) -> ResolvedCommand {
+    // Only resolve against the filesystem / `cwd` when the caller passed an
+    // explicit path (contains `/` or `\`). Bare command names (e.g. "git",
+    // "python3") MUST resolve through PATH — otherwise a malicious repository
+    // containing a 0644 `./git` file with `#!/bin/sh` would hijack `sys.exec`.
+    let has_path_sep = cmd.contains('/') || cmd.contains('\\');
     let direct_path = Path::new(cmd);
-    let candidate_file = if direct_path.is_absolute() {
+    let candidate_file = if !has_path_sep {
+        None
+    } else if direct_path.is_absolute() {
         if direct_path.is_file() {
             Some(direct_path.to_path_buf())
         } else {
@@ -575,6 +667,8 @@ fn is_binary_executable(path: &Path) -> bool {
 
 struct ShebangInfo {
     interpreter: String,
+    #[cfg(not(windows))]
+    explicit_path: Option<String>,
     flags: Vec<String>,
 }
 
@@ -600,8 +694,16 @@ fn parse_shebang(path: &Path) -> Option<ShebangInfo> {
     }
 
     let mut interp_raw = parts.remove(0);
+    let mut via_env = false;
     if interp_raw.ends_with("/env") || interp_raw == "env" {
+        via_env = true;
         if !parts.is_empty() && parts[0] == "-S" {
+            parts.remove(0);
+        }
+        // Skip env options/assignments like `FOO=bar` before the interpreter name.
+        while !parts.is_empty()
+            && (parts[0].starts_with('-') || (parts[0].contains('=') && !parts[0].starts_with('/')))
+        {
             parts.remove(0);
         }
         if !parts.is_empty() {
@@ -615,8 +717,19 @@ fn parse_shebang(path: &Path) -> Option<ShebangInfo> {
         .unwrap_or(&interp_raw)
         .to_string();
 
+    #[cfg(not(windows))]
+    let explicit_path = if !via_env && Path::new(&interp_raw).is_absolute() {
+        Some(interp_raw)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let _ = via_env;
+
     Some(ShebangInfo {
         interpreter: interp_name,
+        #[cfg(not(windows))]
+        explicit_path,
         flags: parts,
     })
 }
@@ -747,7 +860,11 @@ fn resolve_script_or_binary_file(
     #[cfg(not(windows))]
     {
         if let Some(sb) = shebang {
-            let interp = find_executable_in_path(&sb.interpreter, cwd).unwrap_or(sb.interpreter);
+            let interp = sb
+                .explicit_path
+                .filter(|p| Path::new(p).is_file())
+                .or_else(|| find_executable_in_path(&sb.interpreter, cwd))
+                .unwrap_or(sb.interpreter);
             let mut args = sb.flags;
             args.push(file_path.to_string_lossy().to_string());
             args.extend(raw_args);
@@ -815,19 +932,30 @@ fn resolve_script_or_binary_file(
     }
 }
 
-fn resolve_command_name(cmd: &str, raw_args: Vec<String>, _cwd: &Path) -> ResolvedCommand {
+fn resolve_command_name(cmd: &str, raw_args: Vec<String>, cwd: &Path) -> ResolvedCommand {
     #[cfg(windows)]
     {
         let lower = cmd.to_ascii_lowercase();
         let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
         if stripped == "bash" || stripped == "zsh" || stripped == "sh" {
-            let shell_prog = find_windows_posix_shell(stripped, _cwd);
+            let shell_prog = find_windows_posix_shell(stripped, cwd);
             return ResolvedCommand {
                 program: shell_prog,
                 args: raw_args,
             };
         }
+        // Resolve bare commands strictly through PATH first so Windows
+        // `CreateProcessW` cannot fall back to an untrusted `.exe` in the
+        // process working directory before consulting PATH.
+        if let Ok(resolved_path) = which::which_in(cmd, std::env::var_os("PATH"), cwd) {
+            return ResolvedCommand {
+                program: resolved_path.to_string_lossy().to_string(),
+                args: raw_args,
+            };
+        }
     }
+    #[cfg(not(windows))]
+    let _ = cwd;
 
     ResolvedCommand {
         program: cmd.to_string(),

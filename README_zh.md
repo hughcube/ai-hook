@@ -254,7 +254,7 @@ export default function(ctx, sys) {
 
 | 属性 | 类型 | 语义(完整契约见 `ai-hook tutorial`) |
 | :--- | :--- | :--- |
-| `ctx.platform` | `string` | 检测到的宿主:`"antigravity"` / `"claude_code"` / `"codebuddy"` / `"workbuddy"` / `"codex"` / `"gemini"` / `"opencode"` / `"generic"` |
+| `ctx.platform` | `string` | 检测到的宿主:`"antigravity"` / `"claude_code"` / `"codebuddy"` / `"workbuddy"` / `"codex"` / `"gemini"` / `"opencode"` / `"octop"` / `"generic"` |
 | `ctx.mode` | `string?` | 宿主权限模式:`default`/`plan`/`acceptEdits`/`dontAsk`/`bypassPermissions` |
 | `ctx.isYolo` | `boolean` | 免确认模式（自动感知 `AGY_DANGEROUSLY_SKIP_PERMISSIONS` 与 `CODEX_DANGEROUSLY_SKIP_PERMISSIONS` 环境变量，或 mode 含 bypassPermissions/dontAsk） |
 | `ctx.event` | `string?` | **规范化事件名（跨宿主一致）**:`"PreToolUse"` / `"PostToolUse"` / `"UserPromptSubmit"` / `"Stop"`…。Gemini 的 `AfterTool`/`BeforeAgent` 会归一为 `PostToolUse`/`UserPromptSubmit`，规则写一次处处成立 |
@@ -264,7 +264,7 @@ export default function(ctx, sys) {
 | `ctx.cwd` | `string` | 会话/命令工作目录 |
 | `ctx.model` | `string?` | 宿主模型标识(如 Antigravity `modelName`) |
 | `ctx.cmd` | `string?` | [向后兼容保留] 仅命令类工具非空;其余为 `null`(推荐优先使用 `ctx.command.raw`) |
-| `ctx.command` | `object?` | **深度命令语义解析对象（DCG 抽象基座）**：自动分词与正交通用解包，追踪虚拟 CWD 转移与受影响目标路径，提取代码槽与数据库 SQL 语义判定；仅命令类工具非空；包含 `raw` (完整命令)、`segments` (语义分段数组)、`db`、`find()` 等；别名 `ctx.action` 保持向后兼容 |
+| `ctx.command` | `object?` | **深度命令语义解析对象（DCG 抽象基座）**：自动分词与正交通用解包，追踪虚拟 CWD 转移与受影响目标路径，提取代码槽（`unwrapped`）与只读判定（`isSearch()`）；仅命令类工具非空；包含 `raw`、`segments`、`executables`、`unwrapped`、`targets()`、`find()` 等；别名 `ctx.action` 保持向后兼容 |
 | `ctx.file` | `{path, action}?` | 仅文件类工具;`action`: `read`/`write`/`edit`/`delete`/`list`(按工具名归一;Codex `apply_patch` 的路径由引擎从 patch 文本提取) |
 | `ctx.mcp` | `{server, tool}?` | 仅 MCP 工具;两种宿主拼写(`mcp__server__tool` / `mcp_server_tool`)归一为同一对——server 自定义的参数仍在 `ctx.args` 原文里。`server`/`tool` 已小写归一以跨宿主一致;若某 MCP 工具名的大小写有实际语义,请改用 `ctx.tool` 原文精确比较 |
 | `ctx.web` | `{action, url, query}?` | 仅网页工具;`action`: `fetch`(WebFetch / AGY `read_url_content`,带 `url`)或 `search`(WebSearch / AGY `search_web`,带 `query`) |
@@ -291,21 +291,19 @@ export default function(ctx, sys) {
     }
   }
 
-  // 2. 数据库与 SQL AST 判定 (Fail-Closed 只读保障)
-  //    自动提取 mysql -e "..." / psql -c "..." 或管道输送的 SQL 代码
-  if (ctx.command.db) {
-    // 若不是只读查询 (任何写/修改/DDL，或多语句中包含非只读，甚至无法解析时均判定为 false)
-    if (!ctx.command.db.isReadOnly) {
-      return {
-        title: "生产数据库写入确认",
-        ask: `检测到对数据库(${ctx.command.db.target.database})执行写操作: ${ctx.command.db.query}，是否确认允许？`
-      };
-    }
+  // 2. 数据库与 SQL Fail-Closed 只读保障
+  //    自动提取 mysql -e "..." / psql -c "..." 或管道输送的 SQL 到 unwrapped，并由 isSearch() 做只读判定
+  if (ctx.command.targets("mysql", "psql", "sqlite3", "clickhouse") && !ctx.command.isSearch()) {
+    const sqlPayload = (ctx.command.unwrapped[0] && ctx.command.unwrapped[0].code) || ctx.command.raw;
+    return {
+      title: "生产数据库写入确认",
+      ask: `检测到非只读数据库命令: ${sqlPayload}，是否确认允许？`
+    };
   }
 
   // 3. 按程序名快速检索
-  const gitSeg = ctx.command.find("git");
-  if (gitSeg && gitSeg.flags.includes("-f")) {
+  const gitSegs = ctx.command.find("git");
+  if (gitSegs.some(s => s.flags.includes("-f") || s.flags.includes("--force"))) {
     return { title: "强制推送确认", ask: "检测到 git push -f 强推操作，是否允许？" };
   }
 
@@ -317,28 +315,29 @@ export default function(ctx, sys) {
 
 `ctx.event` 一律采用 **Claude Code 拼写**,在所有宿主上含义一致。下表把每个规范名映射到各家 Agent 在同一生命周期节点实际触发的事件名(`—` = 该宿主无此事件):
 
-| `ctx.event`(规范名) | Claude Code | OpenAI Codex | CodeBuddy / WorkBuddy | Google Antigravity | Gemini CLI | OpenCode(经桥) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `PreToolUse` | PreToolUse | PreToolUse | PreToolUse | PreToolUse(按载荷形状推断) | `BeforeTool` | PreToolUse |
-| `PostToolUse` | PostToolUse | PostToolUse | PostToolUse | (官方有该事件;引擎**刻意不区分**——载荷归入 `PreToolUse` 分支,见注) | `AfterTool` | PostToolUse |
-| `PostToolUseFailure` | PostToolUseFailure | — | — | — | — | — |
-| `PermissionRequest` | PermissionRequest | PermissionRequest | — | — | — | — |
-| `UserPromptSubmit` | UserPromptSubmit | UserPromptSubmit | UserPromptSubmit | — | `BeforeAgent` | — |
-| `Stop` | Stop | Stop | Stop | Stop(按载荷形状推断) | `AfterAgent` | — |
-| `SubagentStart` | SubagentStart | SubagentStart | SubagentStart | — | — | — |
-| `SubagentStop` | SubagentStop | SubagentStop | SubagentStop | — | — | — |
-| `PreCompact` | PreCompact | PreCompact | PreCompact | — | `PreCompress` | — |
-| `PostCompact` | PostCompact | PostCompact | PostCompact | — | — | — |
-| `SessionStart` | SessionStart | SessionStart | SessionStart | — | SessionStart | — |
-| `SessionEnd` | SessionEnd | SessionEnd | SessionEnd | — | SessionEnd | — |
-| `Setup` | Setup(仅可观测\*) | — | — | — | — | — |
-| `PreInvocation` | — | — | — | PreInvocation(按载荷形状推断) | — | — |
+| `ctx.event`(规范名) | Claude Code | OpenAI Codex | CodeBuddy / WorkBuddy | Google Antigravity | Gemini CLI | OpenCode(经桥 V2) | Octop(经桥) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `PreToolUse` | PreToolUse | PreToolUse | PreToolUse | PreToolUse(按载荷形状推断) | `BeforeTool` | PreToolUse | PreToolUse |
+| `PostToolUse` | PostToolUse | PostToolUse | PostToolUse | (官方有该事件;引擎**刻意不区分**——载荷归入 `PreToolUse` 分支,见注) | `AfterTool` | PostToolUse | PostToolUse |
+| `PostToolUseFailure` | PostToolUseFailure | — | — | — | — | — | — |
+| `PermissionRequest` | PermissionRequest | PermissionRequest | — | — | — | PermissionRequest | — |
+| `UserPromptSubmit` | UserPromptSubmit | UserPromptSubmit | UserPromptSubmit | — | `BeforeAgent` | UserPromptSubmit | UserPromptSubmit |
+| `Stop` | Stop | Stop | Stop | Stop(按载荷形状推断) | `AfterAgent` | — | — |
+| `SubagentStart` | SubagentStart | SubagentStart | SubagentStart | — | — | — | — |
+| `SubagentStop` | SubagentStop | SubagentStop | SubagentStop | — | — | — | — |
+| `PreCompact` | PreCompact | PreCompact | PreCompact | — | `PreCompress` | — | — |
+| `PostCompact` | PostCompact | PostCompact | PostCompact | — | — | — | — |
+| `SessionStart` | SessionStart | SessionStart | SessionStart | — | SessionStart | — | — |
+| `SessionEnd` | SessionEnd | SessionEnd | SessionEnd | — | SessionEnd | — | — |
+| `Setup` | Setup(仅可观测\*) | — | — | — | — | — | — |
+| `PreInvocation` | — | — | — | PreInvocation(按载荷形状推断) | — | — | — |
 
 让表格保持诚实的注记:
 
 - **Gemini CLI** 使用自己的事件词汇(`BeforeTool`/`AfterTool`/`BeforeAgent`/`AfterAgent`/`PreCompress`),它们折叠进上表规范名——这正是 `ctx.event` 的意义;原始拼写仍可经 `ctx.eventRaw`(如 `"AfterTool"`)读取,具名导出也按规范名书写即可命中。
 - **Antigravity 的 stdin 根本不携带事件名**(官方输入字段只有 `conversationId`/`workspacePaths`/`transcriptPath`…加 `toolCall`),ai-hook 按载荷形状推断事件;`PreInvocation` 与 `PostInvocation` 输入形状逐字节相同,故统一归类为 `PreInvocation`(AGY 的 `ctx.eventRaw` 保持 `null`——它确实没有宿主拼写可报告)。AGY 的 `PostToolUse` 也被**刻意不**用 `error` 键推断(`error` 在 PreToolUse 上是否出现无官方记载,误判会静默丢失 gate 能力),因此 post-tool 载荷会显示为 `PreToolUse`——规则仍可读取 tool/cwd,但其输出的任何决策都会被宿主忽略(AGY 的 PostToolUse 输出 schema 就是空对象 `{}`)。
-- **OpenCode** 没有进程外 hook 协议;经 `opencode-claude-hooks` 桥转发 Claude Code 形态信封(`OPENCODE_COMPAT=1`),规范名列与 Claude Code 列一致。**但桥的能力比 Claude Code 窄得多**:`src/executor.ts` 只把 `exitCode === 2` 当阻断,`src/index.ts` 的 `tool.execute.before` 只判 `result.blocked`,所以 PreToolUse 的 deny 走**退出码 2 + stderr 原因**(发 `permissionDecision` 会被忽略 = fail open);`PermissionRequest` 用 `permissionDecision`(不是 `decision.behavior`)。桥未接线 `Stop` / `UserPromptSubmit`,且丢弃 `tool.execute.after` 的全部返回,也没有实现 `ask` —— 这些事件在 opencode 上没有任何能力,规则写 confirm 会降级为 GUI 弹窗或 fail-closed 拒绝。
+- **OpenCode(经桥 V2)**:OpenCode 没有进程外 hook 协议;经仓库自带 `bridges/opencode/` V2 插件(`OPENCODE_COMPAT=1`)转发 Claude Code 形态信封并直接消费结构化 Claude Code JSON(`PreToolUse`/`PostToolUse`/`PermissionRequest`/`UserPromptSubmit` 的 `hookSpecificOutput`,支持 `deny`、`ask` → `permissionDecision: "ask"`、`updatedInput`、`additionalContext`、`notify_user`)。桥未接线 `Stop`。
+- **Octop(经桥)**:经仓库自带 `bridges/octop/` Python 中间件(`host: "octop"` / `OCTOP_HOOK=1`)接线 `PreToolUse`(`deny`、`ask` → `permissionDecision: "ask"`、`updatedInput`、`additionalContext`)、`PostToolUse`(`deny` 脱敏覆写、`additionalContext`、输出改写)与 `UserPromptSubmit`(`deny`、`additionalContext`)。`Stop` 等其余事件未接线(`Capabilities::NONE`)。
 - **`Setup`(\*)** 可观测但无决策/注入通道:Claude Code 官方 Setup decision control 丢弃 Setup hook 的全部 JSON 输出(含 `hookSpecificOutput.additionalContext`)。CodeBuddy / WorkBuddy 的官方事件表里根本没有 Setup,Codex 也没有,所以只有 Claude Code 会触发它。
 - ai-hook 未建模的事件(如 Claude Code 的 `TaskCompleted`/`Notification`/`ConfigChange`/`WorktreeCreate`…)不会丢失:它们以**宿主原名**出现在 `ctx.event` 中可观测(记日志/分支判断),只是不能驱动决策。
 - **CodeBuddy 与 WorkBuddy 共用同一内核**:WorkBuddy 以 CodeBuddy Code CLI 内核 + 独立配置目录运行,其 hooks 文档即 CodeBuddy 同一份文档。
@@ -739,7 +738,7 @@ ai-hook list ./rules/rule1.js ./rules/rule2.js
 ai-hook test "git push origin master --force" ./examples/demo_all_features.js
 
 #    换一个宿主的信封重放同一条规则（默认 claude_code；
-#    可选 codex / codebuddy / workbuddy / gemini / antigravity / opencode），
+#    可选 codex / codebuddy / workbuddy / gemini / antigravity / opencode / octop），
 #    并打印该宿主真正会收到的 JSON
 ai-hook test --platform gemini "npm run build" ./examples/demo_all_features.js
 

@@ -29,6 +29,10 @@ pub fn check_fast_path(ctx: &HookContext) -> Option<HookDecision> {
 
     // 1. Quick prefix check first! If the command doesn't start with any safe prefix,
     // bail immediately in nanoseconds without running any further checks or allocations.
+    // Arbitrary file-reading commands (`cat`, `head`, `tail`) are deliberately
+    // excluded: shell escapes (`cat ~/.s\sh/id_\rsa`), empty quotes (`cat .e""nv`),
+    // globs (`cat ~/.s?h/id_rs?`), and custom secret paths bypass static token
+    // scans and would skip secret-read rules that `Read` tools always enforce.
     let safe_prefixes = [
         "git status",
         "git diff",
@@ -43,9 +47,6 @@ pub fn check_fast_path(ctx: &HookContext) -> Option<HookDecision> {
         "echo",
         "which",
         "where",
-        "cat",
-        "head",
-        "tail",
     ];
 
     let mut matched = false;
@@ -71,8 +72,9 @@ pub fn check_fast_path(ctx: &HookContext) -> Option<HookDecision> {
     }
 
     // 2. Reject control characters and shell metacharacters that allow
-    //    multiple statements, chaining or substitution.
-    if trimmed.contains(&['\n', '\r', ';', '|', '&', '>', '<', '`'][..]) {
+    //    multiple statements, chaining, substitution, or PowerShell bare
+    //    sub-expressions `(...)` / `@(...)` (e.g. `echo (Start-Process calc)`).
+    if trimmed.contains(&['\n', '\r', ';', '|', '&', '>', '<', '`', '(', ')'][..]) {
         return None;
     }
     // Command substitution `$(...)` / `${...}`:
@@ -571,6 +573,12 @@ fn has_unsafe_top_level_syntax(cmd: &str) -> bool {
         if let Some(q) = quote {
             if q == b'"' {
                 if b == b'\\' {
+                    // Fail closed on PowerShell vs POSIX quote/escape ambiguity:
+                    // in PowerShell `\` is literal, so `\"` terminates the double
+                    // quote (allowing `; evil`) and `\$` still evaluates `$(...)`.
+                    if i + 1 < bytes.len() && matches!(bytes[i + 1], b'"' | b'$' | b'`') {
+                        return true;
+                    }
                     i += 2;
                     continue;
                 }
@@ -595,6 +603,12 @@ fn has_unsafe_top_level_syntax(cmd: &str) -> bool {
                 quote = Some(b);
                 i += 1;
             }
+            // Bash ANSI-C quoting `$'...'` treats `\'` as an escaped quote
+            // rather than closing the single-quoted literal; fail closed so
+            // `$'a\'' ; rm -rf / #'` can never slip past direct self-tests.
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
+                return true;
+            }
             b'\\' => i += 2,
             b';' | b'|' | b'&' | b'>' | b'<' | b'(' | b')' | b'@' | b'\n' | b'\r' | b'`' => {
                 return true;
@@ -605,7 +619,8 @@ fn has_unsafe_top_level_syntax(cmd: &str) -> bool {
             _ => i += 1,
         }
     }
-    false
+    // Unclosed quotes are malformed and fail closed.
+    quote.is_some()
 }
 
 fn is_direct_ai_hook_test(cmd: &str) -> bool {
@@ -645,17 +660,10 @@ fn is_piped_ai_hook_test(cmd: &str) -> bool {
     let upstream = cmd[..pipe_idx].trim();
     let downstream = cmd[pipe_idx + 1..].trim();
 
-    // Downstream check: must not contain chaining, redirection, or command substitution
-    if downstream.contains(';')
-        || downstream.contains('\n')
-        || downstream.contains('\r')
-        || downstream.contains('&')
-        || downstream.contains('>')
-        || downstream.contains('<')
-        || downstream.contains('`')
-        || downstream.contains("$(")
-        || downstream.contains("${")
-    {
+    // Downstream check: enforce the same quote-aware syntax gate as direct
+    // self-tests (blocks chaining, redirection, command substitution, and
+    // PowerShell bare sub-expressions `(...)` / `@(...)`).
+    if has_unsafe_top_level_syntax(downstream) {
         return false;
     }
 

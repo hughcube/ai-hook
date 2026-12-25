@@ -272,6 +272,22 @@ pub fn capabilities(platform: Platform, event: HookEvent) -> Capabilities {
             F::None,
         )
         .gated(),
+        // Octop `kind: hook` AgentMiddleware: PreToolUse gate supporting
+        // deny (error ToolMessage), native HITL ask (`interrupt(hitl_request)`
+        // rendered as Dashboard / WeCom / IM approval cards), parameter
+        // mutation (`updatedInput`), and model context injection
+        // (`additionalContext`). Octop has no user-only `systemMessage` channel,
+        // so `notify_user` stays false.
+        (P::Octop, E::PreToolUse) => Capabilities::new(
+            D::PermissionDecision,
+            A::PermissionAsk,
+            I::AdditionalContext,
+            false,
+            M::UpdatedInput,
+            R::None,
+            F::None,
+        )
+        .gated(),
         // OpenCode V2（agents-bridge 插件直连）：PreToolUse 支持 JSON 协议决策
         // （deny / permissionDecision:"ask" / updatedInput）。因 V2
         // `tool.hook("execute.before")` 无 additionalContext/systemMessage 注入
@@ -397,6 +413,15 @@ pub fn capabilities(platform: Platform, event: HookEvent) -> Capabilities {
             R::UpdatedToolOutput,
             F::None,
         ),
+        (P::Octop, E::PostToolUse) => Capabilities::new(
+            D::TopLevelBlock,
+            A::None,
+            I::AdditionalContext,
+            false,
+            M::None,
+            R::UpdatedToolOutput,
+            F::None,
+        ),
         // Codex: 官方 `decision:"block"` 不撤销已执行的命令,而是
         // "replaces the tool result with that feedback";
         // `updatedToolOutput` / `updatedMCPToolOutput` 官方写明
@@ -466,6 +491,16 @@ pub fn capabilities(platform: Platform, event: HookEvent) -> Capabilities {
             )
             .gated()
         }
+        (P::Octop, E::UserPromptSubmit) => Capabilities::new(
+            D::TopLevelBlock,
+            A::None,
+            I::AdditionalContext,
+            false,
+            M::None,
+            R::None,
+            F::None,
+        )
+        .gated(),
         // CodeBuddy / WorkBuddy 官方:UserPromptSubmit 用
         // `{"continue": false, "reason": …}` 阻断(随包实现
         // `executeUserPromptSubmitHooks` 是 `!ea.allowed → throw`,
@@ -867,5 +902,45 @@ mod tests {
             capabilities(Platform::ClaudeCode, HookEvent::Setup),
             Capabilities::NONE
         );
+    }
+
+    #[test]
+    fn octop_native_capabilities() {
+        let pre = capabilities(Platform::Octop, HookEvent::PreToolUse);
+        assert!(pre.gate);
+        assert_eq!(pre.deny, DenyShape::PermissionDecision);
+        assert_eq!(pre.ask, AskShape::PermissionAsk);
+        assert!(pre.can_inject());
+        assert!(!pre.notify_user);
+        assert_eq!(pre.mutate_input, MutateShape::UpdatedInput);
+
+        let post = capabilities(Platform::Octop, HookEvent::PostToolUse);
+        assert!(!post.gate);
+        assert!(post.can_inject());
+        assert!(!post.notify_user);
+        assert_eq!(post.replace_output, ReplaceShape::UpdatedToolOutput);
+
+        let prompt = capabilities(Platform::Octop, HookEvent::UserPromptSubmit);
+        assert!(prompt.gate);
+        assert_eq!(prompt.deny, DenyShape::TopLevelBlock);
+        assert!(prompt.can_inject());
+        assert!(!prompt.notify_user);
+
+        // Events not wired in bridges/octop/main.py stay Capabilities::NONE
+        // so rules never assume an unimplemented channel works.
+        for ev in [
+            HookEvent::Stop,
+            HookEvent::SubagentStop,
+            HookEvent::PostToolUseFailure,
+            HookEvent::SessionStart,
+            HookEvent::SubagentStart,
+            HookEvent::PermissionRequest,
+        ] {
+            assert_eq!(
+                capabilities(Platform::Octop, ev),
+                Capabilities::NONE,
+                "unwired Octop event {ev:?} must stay NONE"
+            );
+        }
     }
 }

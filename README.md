@@ -255,7 +255,7 @@ Through the `ctx` object, your rule can inspect the AI Agent type, the full raw 
 
 | Property | Type | Semantics (full contract: `ai-hook tutorial`) |
 | :--- | :--- | :--- |
-| `ctx.platform` | `string` | Detected host: `"antigravity"` / `"claude_code"` / `"codebuddy"` / `"workbuddy"` / `"codex"` / `"gemini"` / `"opencode"` / `"generic"` |
+| `ctx.platform` | `string` | Detected host: `"antigravity"` / `"claude_code"` / `"codebuddy"` / `"workbuddy"` / `"codex"` / `"gemini"` / `"opencode"` / `"octop"` / `"generic"` |
 | `ctx.mode` | `string?` | Host permission mode: `default`/`plan`/`acceptEdits`/`dontAsk`/`bypassPermissions` |
 | `ctx.isYolo` | `boolean` | No-confirm mode (auto-detects `AGY_DANGEROUSLY_SKIP_PERMISSIONS` and `CODEX_DANGEROUSLY_SKIP_PERMISSIONS`, or mode bypassPermissions/dontAsk) |
 | `ctx.event` | `string?` | **Canonical event name (identical across hosts)**: `"PreToolUse"` / `"PostToolUse"` / `"UserPromptSubmit"` / `"Stop"`… Gemini's `AfterTool`/`BeforeAgent` fold into `PostToolUse`/`UserPromptSubmit`, so a rule written once holds everywhere |
@@ -265,7 +265,7 @@ Through the `ctx` object, your rule can inspect the AI Agent type, the full raw 
 | `ctx.cwd` | `string` | Session/command working directory |
 | `ctx.model` | `string?` | Host model id (e.g. Antigravity `modelName`) |
 | `ctx.cmd` | `string?` | [backwards compatible] Command tools only; prefer `ctx.command.raw` |
-| `ctx.command` | `object?` | **Deep command semantic object (DCG abstraction)**: Tokenization and orthogonal unpacking, virtual CWD tracking, operand path resolution, inline/piped code extraction, and SQL AST evaluation; command tools only; alias `ctx.action` for backward compatibility |
+| `ctx.command` | `object?` | **Deep command semantic object (DCG abstraction)**: Tokenization and orthogonal unpacking, virtual CWD tracking, operand path resolution, inline/piped code extraction, and SQL read-only/destructive detection (`isReadOnlySql` / `isSqlReadOnly`); command tools only; alias `ctx.action` for backward compatibility |
 | `ctx.file` | `{path, action}?` | File tools only; `action`: `read`/`write`/`edit`/`delete`/`list` (Codex `apply_patch` targets are extracted from the patch text by the engine) |
 | `ctx.mcp` | `{server, tool}?` | MCP tools only; both host spellings (`mcp__server__tool` / `mcp_server_tool`) normalize to the same pair — server-defined parameters stay verbatim in `ctx.args`. `server`/`tool` are lower-cased for host-free matching; if an MCP tool's exact case matters, compare against `ctx.tool` verbatim |
 | `ctx.web` | `{action, url, query}?` | Web tools only; `action`: `fetch` (WebFetch / AGY `read_url_content`, has `url`) or `search` (WebSearch / AGY `search_web`, has `query`) |
@@ -292,21 +292,19 @@ export default function(ctx, sys) {
     }
   }
 
-  // 2. Database & SQL AST evaluation (Fail-Closed read-only enforcement)
-  //    Unpacks queries from mysql -e "..." / psql -c "..." or piped stdin
-  if (ctx.command.db) {
-    // If query is not read-only (any write/mutation/DDL, multi-statement write, or unparseable syntax)
-    if (!ctx.command.db.isReadOnly) {
-      return {
-        title: "Database Mutation Authorization",
-        ask: `Detected mutation against database (${ctx.command.db.target.database}): ${ctx.command.db.query}. Allow execution?`
-      };
-    }
+  // 2. Database & SQL Fail-Closed read-only verification
+  //    Unpacks queries from mysql -e "..." / psql -c "..." or piped stdin into `unwrapped`
+  if (ctx.command.targets("mysql", "psql", "sqlite3", "clickhouse") && !ctx.command.isSearch()) {
+    const sqlPayload = (ctx.command.unwrapped[0] && ctx.command.unwrapped[0].code) || ctx.command.raw;
+    return {
+      title: "Database Mutation Authorization",
+      ask: `Detected non-read-only database command: ${sqlPayload}. Allow execution?`
+    };
   }
 
   // 3. Fast lookup by program name
-  const gitSeg = ctx.command.find("git");
-  if (gitSeg && gitSeg.flags.includes("-f")) {
+  const gitSegs = ctx.command.find("git");
+  if (gitSegs.some(s => s.flags.includes("-f") || s.flags.includes("--force"))) {
     return { title: "Force Push Authorization", ask: "Detected git push -f. Allow execution?" };
   }
 
@@ -318,28 +316,29 @@ export default function(ctx, sys) {
 
 `ctx.event` is the **Claude Code spelling**, used identically on every host. The table maps each canonical name to the event each agent fires for the same lifecycle point (`—` = the host has no such event):
 
-| `ctx.event` (canonical) | Claude Code | OpenAI Codex | CodeBuddy / WorkBuddy | Google Antigravity | Gemini CLI | OpenCode (bridge) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `PreToolUse` | PreToolUse | PreToolUse | PreToolUse | PreToolUse (shape-inferred) | `BeforeTool` | PreToolUse |
-| `PostToolUse` | PostToolUse | PostToolUse | PostToolUse | (official event; deliberately *not* distinguished — payloads land under `PreToolUse`, see note) | `AfterTool` | PostToolUse |
-| `PostToolUseFailure` | PostToolUseFailure | — | — | — | — | — |
-| `PermissionRequest` | PermissionRequest | PermissionRequest | — | — | — | — |
-| `UserPromptSubmit` | UserPromptSubmit | UserPromptSubmit | UserPromptSubmit | — | `BeforeAgent` | — |
-| `Stop` | Stop | Stop | Stop | Stop (shape-inferred) | `AfterAgent` | — |
-| `SubagentStart` | SubagentStart | SubagentStart | SubagentStart | — | — | — |
-| `SubagentStop` | SubagentStop | SubagentStop | SubagentStop | — | — | — |
-| `PreCompact` | PreCompact | PreCompact | PreCompact | — | `PreCompress` | — |
-| `PostCompact` | PostCompact | PostCompact | PostCompact | — | — | — |
-| `SessionStart` | SessionStart | SessionStart | SessionStart | — | SessionStart | — |
-| `SessionEnd` | SessionEnd | SessionEnd | SessionEnd | — | SessionEnd | — |
-| `Setup` | Setup (observe only\*) | — | — | — | — | — |
-| `PreInvocation` | — | — | — | PreInvocation (shape-inferred) | — | — |
+| `ctx.event` (canonical) | Claude Code | OpenAI Codex | CodeBuddy / WorkBuddy | Google Antigravity | Gemini CLI | OpenCode (bridge V2) | Octop (bridge) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `PreToolUse` | PreToolUse | PreToolUse | PreToolUse | PreToolUse (shape-inferred) | `BeforeTool` | PreToolUse | PreToolUse |
+| `PostToolUse` | PostToolUse | PostToolUse | PostToolUse | (official event; deliberately *not* distinguished — payloads land under `PreToolUse`, see note) | `AfterTool` | PostToolUse | PostToolUse |
+| `PostToolUseFailure` | PostToolUseFailure | — | — | — | — | — | — |
+| `PermissionRequest` | PermissionRequest | PermissionRequest | — | — | — | PermissionRequest | — |
+| `UserPromptSubmit` | UserPromptSubmit | UserPromptSubmit | UserPromptSubmit | — | `BeforeAgent` | UserPromptSubmit | UserPromptSubmit |
+| `Stop` | Stop | Stop | Stop | Stop (shape-inferred) | `AfterAgent` | — | — |
+| `SubagentStart` | SubagentStart | SubagentStart | SubagentStart | — | — | — | — |
+| `SubagentStop` | SubagentStop | SubagentStop | SubagentStop | — | — | — | — |
+| `PreCompact` | PreCompact | PreCompact | PreCompact | — | `PreCompress` | — | — |
+| `PostCompact` | PostCompact | PostCompact | PostCompact | — | — | — | — |
+| `SessionStart` | SessionStart | SessionStart | SessionStart | — | SessionStart | — | — |
+| `SessionEnd` | SessionEnd | SessionEnd | SessionEnd | — | SessionEnd | — | — |
+| `Setup` | Setup (observe only\*) | — | — | — | — | — | — |
+| `PreInvocation` | — | — | — | PreInvocation (shape-inferred) | — | — | — |
 
 Notes that keep the table honest:
 
 - **Gemini CLI** spells events in its own vocabulary (`BeforeTool`/`AfterTool`/`BeforeAgent`/`AfterAgent`/`PreCompress`). They fold into the canonical names above — that is the whole point of `ctx.event` — while the original spelling stays readable as `ctx.eventRaw` (e.g. `"AfterTool"`) and named exports can still be written per canonical name.
 - **Antigravity sends no event name on stdin at all** (its official input fields are `conversationId`/`workspacePaths`/`transcriptPath`/… plus `toolCall`); ai-hook infers the event from the envelope shape. `PreInvocation` and `PostInvocation` have byte-identical input shapes, so both are classified as `PreInvocation` (`ctx.eventRaw` stays `null` for AGY — it genuinely has no spelling to report). AGY's `PostToolUse` is deliberately **not** inferred from the `error` key either (its presence is undocumented for `PreToolUse`, and a misclassification would silently drop the gate), so a post-tool payload is reported as `PreToolUse` — rules on it can still read the tool/cwd, but any decision they emit is ignored by the host, whose `PostToolUse` output schema is the empty object `{}`.
-- **OpenCode** has no out-of-process hook protocol; through the `opencode-claude-hooks` bridge it forwards Claude-Code-shaped envelopes (`OPENCODE_COMPAT=1`), so the canonical column equals the Claude Code column. **The bridge surface is much narrower than Claude Code's**, though: `src/executor.ts` only treats `exitCode === 2` as a block and `src/index.ts` checks just `result.blocked` in `tool.execute.before`, so a PreToolUse deny is delivered as **exit code 2 with the reason on stderr** (`permissionDecision` would be ignored = fail open). `PermissionRequest` uses `permissionDecision` (not `decision.behavior`). The bridge wires neither `Stop` nor `UserPromptSubmit`, discards everything `tool.execute.after` returns, and implements no `ask` — those events carry no capability on opencode, and a `confirm` degrades to the GUI dialog or a fail-closed deny.
+- **OpenCode (Bridge V2)**: OpenCode has no out-of-process hook protocol; through the shipped `bridges/opencode/` V2 plugin (`OPENCODE_COMPAT=1`), it forwards Claude-Code-shaped envelopes and consumes structured Claude Code JSON (`hookSpecificOutput` for `PreToolUse`/`PostToolUse`/`PermissionRequest`/`UserPromptSubmit`, including `deny`, `ask` → `permissionDecision: "ask"`, `updatedInput`, `additionalContext`, and `notify_user`). `Stop` is not wired on OpenCode.
+- **Octop (Bridge)**: Through the shipped `bridges/octop/` Python middleware (`host: "octop"` / `OCTOP_HOOK=1`), Octop wires `PreToolUse` (`deny`, `ask` → `permissionDecision: "ask"`, `updatedInput`, `additionalContext`), `PostToolUse` (`deny`/error-mask, `additionalContext`, output rewrite), and `UserPromptSubmit` (`deny`, `additionalContext`). `Stop` and other lifecycle events are not wired (`Capabilities::NONE`).
 - **`Setup` (\*)** is observable but has no decision/inject channel: Claude Code's official Setup decision control discards a Setup hook's JSON output fields (including `hookSpecificOutput.additionalContext`). Setup is absent from the CodeBuddy / WorkBuddy official event list and from Codex's, so only Claude Code ever fires it.
 - Events ai-hook does not model (e.g. Claude Code `TaskCompleted`, `Notification`, `ConfigChange`, `WorktreeCreate`… ) are never lost: they surface as `ctx.event` with the **host's own spelling** and can be observed (logged / branched on), they just cannot drive a decision.
 - **CodeBuddy and WorkBuddy share one engine**: WorkBuddy runs the CodeBuddy Code CLI with its own config directory, and its hooks documentation is the same CodeBuddy document.
@@ -757,7 +756,7 @@ ai-hook list ./rules/rule1.js ./rules/rule2.js
 ai-hook test "git push origin master --force" ./examples/demo_all_features.js
 
 #    Replay the same rule against another host's envelope (default: claude_code;
-#    also codex / codebuddy / workbuddy / gemini / antigravity / opencode).
+#    also codex / codebuddy / workbuddy / gemini / antigravity / opencode / octop).
 #    Prints the exact JSON that host would receive.
 ai-hook test --platform gemini "npm run build" ./examples/demo_all_features.js
 

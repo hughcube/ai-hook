@@ -475,6 +475,11 @@ pub fn is_single_sql_read_only(stmt: &str) -> bool {
             }
         }
         if cleaned.starts_with("/*") {
+            // MySQL executable conditional comments (`/*!50000 DROP ... */`)
+            // are executed by the server — fail closed immediately.
+            if cleaned.starts_with("/*!") {
+                return false;
+            }
             if let Some(pos) = cleaned.find("*/") {
                 cleaned = cleaned[pos + 2..].trim();
                 continue;
@@ -503,12 +508,136 @@ pub fn is_single_sql_read_only(stmt: &str) -> bool {
     }
 
     let upper = cleaned.to_ascii_uppercase();
-    !(upper.contains("INTO OUTFILE") || upper.contains("INTO DUMPFILE"))
+    if upper.contains("INTO OUTFILE") || upper.contains("INTO DUMPFILE") {
+        return false;
+    }
+
+    // Writable CTEs (`WITH d AS (DELETE FROM ... RETURNING *) SELECT ...`) and
+    // `EXPLAIN ANALYZE <write>` actually execute mutations — reject any
+    // non-read-only keyword inside `WITH` or `EXPLAIN` statements.
+    if first_token == "WITH" || first_token == "EXPLAIN" {
+        const WRITE_KEYWORDS: &[&str] = &[
+            "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE",
+            "MERGE", "COPY", "CALL", "DO", "GRANT", "REVOKE", "LOCK", "SET", "EXECUTE", "ANALYZE",
+        ];
+        // Scan uppercase ASCII word tokens outside string literals, comments,
+        // and backtick-quoted identifiers so `/* ' */` or `` `a'b` `` cannot
+        // flip `in_sq` and blind the keyword scanner.
+        let mut word = String::new();
+        let bytes = cleaned.as_bytes();
+        let mut idx = 0;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut in_bt = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if !in_sq && !in_dq && !in_bt {
+                if (b == b'-' && idx + 1 < bytes.len() && bytes[idx + 1] == b'-') || b == b'#' {
+                    if !word.is_empty() {
+                        if WRITE_KEYWORDS.contains(&word.as_str()) {
+                            return false;
+                        }
+                        word.clear();
+                    }
+                    while idx < bytes.len() && bytes[idx] != b'\n' && bytes[idx] != b'\r' {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+                    if !word.is_empty() {
+                        if WRITE_KEYWORDS.contains(&word.as_str()) {
+                            return false;
+                        }
+                        word.clear();
+                    }
+                    idx += 2;
+                    while idx + 1 < bytes.len() && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                        idx += 1;
+                    }
+                    idx = (idx + 2).min(bytes.len());
+                    continue;
+                }
+            }
+            if b == b'\'' && !in_dq && !in_bt {
+                if in_sq && idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' {
+                    idx += 2;
+                    continue;
+                }
+                in_sq = !in_sq;
+                word.clear();
+                idx += 1;
+                continue;
+            }
+            if b == b'"' && !in_sq && !in_bt {
+                in_dq = !in_dq;
+                word.clear();
+                idx += 1;
+                continue;
+            }
+            if b == b'`' && !in_sq && !in_dq {
+                in_bt = !in_bt;
+                word.clear();
+                idx += 1;
+                continue;
+            }
+            if !in_sq && !in_dq && !in_bt {
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    word.push((b as char).to_ascii_uppercase());
+                } else if !word.is_empty() {
+                    if WRITE_KEYWORDS.contains(&word.as_str()) {
+                        return false;
+                    }
+                    word.clear();
+                }
+            }
+            idx += 1;
+        }
+        if !word.is_empty() && WRITE_KEYWORDS.contains(&word.as_str()) {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Check if an entire SQL payload is strictly read-only.
-/// Fail-closed: any non-read-only statement or empty payload returns false.
+/// Fail-closed: any non-read-only statement, dialect-ambiguous backslash-quote
+/// escape, MySQL executable conditional comment, psql/mysql/sqlite3 CLI
+/// meta-command, or empty payload returns false.
 pub fn is_sql_read_only(sql: &str) -> bool {
+    // 1. MySQL executable comments (`/*!...*/`) can hide DDL/DML anywhere.
+    if sql.contains("/*!") {
+        return false;
+    }
+    // 2. CLI meta-commands: psql (`\!`, `\o`, `\g`, `\i`, `\w`, `\copy`),
+    //    mysql (`system`, `\.`), sqlite3 (`.shell`, `.system`, `.output`, `.once`, `.read`).
+    //    Check both line-leading commands and inline psql `\g` / `\!` / `\o`.
+    let lower_sql = sql.to_ascii_lowercase();
+    for inline_meta in [r"\!", r"\g", r"\o", r"\i", r"\w", r"\copy", r"\."] {
+        if lower_sql.contains(inline_meta) {
+            return false;
+        }
+    }
+    for line in lower_sql.lines() {
+        let lt = line.trim_start();
+        if lt.starts_with("system ")
+            || lt.starts_with(".shell")
+            || lt.starts_with(".system")
+            || lt.starts_with(".output")
+            || lt.starts_with(".once")
+            || lt.starts_with(".read")
+        {
+            return false;
+        }
+    }
+    // 3. Backslash-single-quote (`\'`) inside SQL is a literal backslash +
+    //    closing quote in PostgreSQL/SQLite (`standard_conforming_strings=on`)
+    //    but an escaped quote in MySQL — fail closed on ambiguity.
+    if sql.contains(r"\'") {
+        return false;
+    }
+
     let stmts = split_sql_statements(sql);
     if stmts.is_empty() {
         return false;
@@ -553,6 +682,30 @@ pub fn extract_flags_and_args(
         "--init-command",
     ];
 
+    let exec_name = words
+        .first()
+        .map(|w| normalize_exec_token(w))
+        .unwrap_or_default();
+    let is_fs_operand_tool = matches!(
+        exec_name.as_str(),
+        "rm" | "rmdir"
+            | "unlink"
+            | "mv"
+            | "cp"
+            | "ln"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "touch"
+            | "mkdir"
+            | "shred"
+            | "truncate"
+            | "ls"
+            | "cat"
+            | "head"
+            | "tail"
+    );
+
     let mut flags = Vec::new();
     let mut args = Vec::new();
     let mut i = if words.is_empty() { 0 } else { 1 };
@@ -589,6 +742,22 @@ pub fn extract_flags_and_args(
 
         let is_value_option = if clean_f.contains('=') {
             false
+        } else if is_fs_operand_tool {
+            // For filesystem tools, `-f`, `-i`, `-v`, `-d`, `-s`, `-p`, `-h`,
+            // `-L` are boolean switches — consuming the next token would drop
+            // the file operand (`rm -f /etc/passwd`, `ln -s a b`). Only skip
+            // values for flags that genuinely take an argument on these tools.
+            match exec_name.as_str() {
+                "cp" | "mv" | "ln" => matches!(clean_f.as_str(), "-t" | "--target-directory"),
+                "truncate" => matches!(clean_f.as_str(), "-s" | "--size" | "-r" | "--reference"),
+                "touch" => matches!(
+                    clean_f.as_str(),
+                    "-d" | "--date" | "-t" | "-r" | "--reference"
+                ),
+                "mkdir" => matches!(clean_f.as_str(), "-m" | "--mode"),
+                "head" | "tail" => matches!(clean_f.as_str(), "-n" | "--lines" | "-c" | "--bytes"),
+                _ => false,
+            }
         } else {
             VALUE_FLAGS_SHORT.contains(&clean_f.as_str())
                 || VALUE_FLAGS_LONG.contains(&clean_f.as_str())
@@ -1041,6 +1210,27 @@ fn try_strip_env_assign(s: &str) -> Option<(String, String, String)> {
     Some((remaining, key, val_str))
 }
 
+/// Splits whitespace-delimited words along with their starting byte offsets in `s`.
+fn word_spans(s: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        out.push((start, &s[start..i]));
+    }
+    out
+}
+
 fn try_strip_sudo(s: &str) -> Option<String> {
     let first_word_end = s.find(char::is_whitespace).unwrap_or(s.len());
     let first_word = &s[..first_word_end];
@@ -1054,10 +1244,10 @@ fn try_strip_sudo(s: &str) -> Option<String> {
         return None;
     }
 
-    let words: Vec<&str> = rest.split_whitespace().collect();
+    let words = word_spans(rest);
     let mut i = 0;
     while i < words.len() {
-        let w = words[i];
+        let w = words[i].1;
         if w == "--" {
             i += 1;
             break;
@@ -1078,11 +1268,7 @@ fn try_strip_sudo(s: &str) -> Option<String> {
     }
 
     if i < words.len() {
-        // Locate where words[i] begins in rest
-        let target = words[i];
-        if let Some(pos) = rest.find(target) {
-            return Some(rest[pos..].to_string());
-        }
+        return Some(rest[words[i].0..].to_string());
     }
     None
 }
@@ -1108,13 +1294,23 @@ fn try_strip_env_command(s: &str) -> Option<(String, HashMap<String, String>)> {
         if t.is_empty() {
             return None;
         }
-        if let Some(next) = t.strip_prefix("--") {
-            return Some((next.trim_start().to_string(), extra_vars));
+        // Only treat standalone `--` (end of options), NEVER `--ignore-environment`
+        // or `--unset=...`!
+        if t == "--" {
+            return None;
+        }
+        if let Some(after_dd) = t.strip_prefix("--")
+            && after_dd.starts_with(char::is_whitespace)
+        {
+            return Some((after_dd.trim_start().to_string(), extra_vars));
         }
         if t.starts_with('-') {
             let end = t.find(char::is_whitespace).unwrap_or(t.len());
             let flag = &t[..end];
-            if matches!(flag, "-u" | "-C" | "-f" | "-a") {
+            if matches!(
+                flag,
+                "-u" | "-C" | "-f" | "-a" | "--unset" | "--chdir" | "--argv0" | "--block-signal"
+            ) {
                 let after_flag = t[end..].trim_start();
                 let arg_end = after_flag
                     .find(char::is_whitespace)
@@ -1189,20 +1385,52 @@ fn try_strip_execution_wrapper(s: &str, stripped: &mut Vec<String>) -> Option<St
     if basename == "nice" {
         stripped.push("nice".to_string());
         let rest = s[first_word.len()..].trim_start();
-        let words: Vec<&str> = rest.split_whitespace().collect();
+        let words = word_spans(rest);
         let mut i = 0;
-        if i < words.len() && (words[i] == "-n" || words[i].starts_with('-')) {
-            i += if words[i] == "-n" { 2 } else { 1 };
+        if i < words.len() && (words[i].1 == "-n" || words[i].1.starts_with('-')) {
+            i += if words[i].1 == "-n" { 2 } else { 1 };
         }
-        if i < words.len()
-            && let Some(pos) = rest.find(words[i])
-        {
-            return Some(rest[pos..].to_string());
+        if i < words.len() {
+            return Some(rest[words[i].0..].to_string());
         }
         return Some(rest.to_string());
     }
 
     None
+}
+
+/// Removes POSIX inline quoting and backslash escapes inside an executable word
+/// (e.g. `r'm'`, `r""m`, `r\m` -> `rm`) while preserving Windows path backslashes
+/// when a drive letter (`C:\...`) or UNC (`\\...`) is present.
+fn unquote_shell_word(word: &str) -> String {
+    let trimmed = word.trim_matches(|c| c == '\'' || c == '"');
+    let looks_like_win_path = (trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[2] == b'\\')
+        || trimmed.starts_with(r"\\");
+    let mut out = String::with_capacity(word.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = word.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !in_single && !looks_like_win_path {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Extract base executable and subcommand.
@@ -1217,7 +1445,8 @@ pub fn extract_executable_and_subcommand(normalized: &str) -> (String, Option<St
         return (String::new(), None);
     }
 
-    let raw_exec = words[0].trim_matches(|c| c == '\'' || c == '"');
+    let unquoted = unquote_shell_word(&words[0]);
+    let raw_exec = unquoted.as_str();
     let basename = raw_exec.rsplit(['/', '\\']).next().unwrap_or(raw_exec);
     let exec_lower = basename
         .strip_suffix(".exe")
@@ -1390,31 +1619,39 @@ fn strip_redirections(s: &str) -> String {
 /// Split a command into compound segments separated by &&, ||, ;, |, or newlines,
 /// respecting single/double quotes, command substitutions $(...), and backticks.
 pub fn split_compound_segments(command: &str) -> Vec<String> {
+    let (primary, extras) = split_compound_segments_dual(command);
+    let mut merged = primary;
+    merged.extend(extras);
+    merged
+}
+
+/// Splits a command into its primary (POSIX) segments plus any extra segments
+/// only exposed under PowerShell backslash-quote semantics. Keeping the two
+/// sets separate allows `analyze_command_with_cwd` to advance `virtualCwd`
+/// deterministically along the primary sequence without duplicating `cd`
+/// transitions, while still auditing every command revealed by the alternate
+/// quote reading (fail-closed against segment-count padding attacks).
+fn split_compound_segments_dual(command: &str) -> (Vec<String>, Vec<String>) {
     let posix = split_compound_segments_once(command, false);
-    // `\` is an escape in POSIX shells but a literal path separator in
-    // PowerShell, so `"C:\" ; rm` ends the quote there and runs two commands.
-    // Whenever a backslash-quote pair appears, union both readings
-    // (fail-closed: extra segments can only expose more, never hide one).
     if command.contains("\\'") || command.contains("\\\"") {
         let ps = split_compound_segments_once(command, true);
-        // Prefer the reading with more segments: extra splits only expose more
-        // commands. Union only when both agree on the count.
-        if ps.len() > posix.len() {
-            return ps;
+        if ps.len() <= 1 && posix.len() > 1 {
+            return (posix, Vec::new());
         }
-        if posix.len() > ps.len() {
-            return posix;
+        if posix.len() <= 1 && ps.len() > 1 {
+            return (ps, Vec::new());
         }
-        let mut seen = std::collections::HashSet::new();
-        let mut merged = Vec::new();
-        for seg in posix.into_iter().chain(ps) {
-            if !seg.is_empty() && seen.insert(seg.clone()) {
-                merged.push(seg);
+        let seen: std::collections::HashSet<String> = posix.iter().cloned().collect();
+        let mut extras = Vec::new();
+        let mut seen_extra = std::collections::HashSet::new();
+        for seg in ps {
+            if !seg.is_empty() && !seen.contains(&seg) && seen_extra.insert(seg.clone()) {
+                extras.push(seg);
             }
         }
-        merged
+        (posix, extras)
     } else {
-        posix
+        (posix, Vec::new())
     }
 }
 
@@ -1875,37 +2112,52 @@ pub fn extract_remote_or_container_command(
     raw_segment: &str,
 ) -> Option<UnwrappedScript> {
     if executable == "ssh" || executable == "sftp" {
+        const SSH_ARG_FLAGS: &[char] = &[
+            'p', 'i', 'l', 'o', 'c', 'b', 'F', 'J', 'D', 'L', 'R', 'W', 'w', 'm', 'O', 'I', 'B',
+            'E', 'S',
+        ];
         let words = split_args(raw_segment);
         let mut i = 1;
         while i < words.len() {
             let w = &words[i];
-            if w.starts_with('-') {
-                if !w.contains('=')
-                    && matches!(
-                        w.as_str(),
-                        "-p" | "-i"
-                            | "-l"
-                            | "-o"
-                            | "-c"
-                            | "-b"
-                            | "-F"
-                            | "-J"
-                            | "-D"
-                            | "-L"
-                            | "-R"
-                            | "-W"
-                            | "-w"
-                            | "-m"
-                            | "-O"
-                            | "-I"
-                            | "-B"
-                            | "-E"
-                            | "-S"
-                    )
-                    && i + 1 < words.len()
-                {
-                    i += 2;
-                    continue;
+            if w == "--" {
+                i += 1;
+                if i + 1 < words.len() {
+                    let remote_words = &words[i + 1..];
+                    let clean_remote = if remote_words.len() == 1 {
+                        unwrap_ssh_remote_arg(&remote_words[0])
+                    } else {
+                        remote_words.join(" ").trim().to_string()
+                    };
+                    if !clean_remote.is_empty() {
+                        return Some(UnwrappedScript {
+                            interpreter: "ssh".to_string(),
+                            code: clean_remote,
+                        });
+                    }
+                }
+                break;
+            }
+            if w.starts_with('-') && w.len() > 1 {
+                if !w.starts_with("--") && !w.contains('=') {
+                    // Walk clustered short options (e.g. `-ti key.pem`, `-p22`):
+                    // if any flag in the cluster expects a value and is the last
+                    // char of the cluster, consume the next token too.
+                    let cluster: Vec<char> = w[1..].chars().collect();
+                    let mut takes_next = false;
+                    for (ci, ch) in cluster.iter().enumerate() {
+                        if SSH_ARG_FLAGS.contains(ch) {
+                            if ci + 1 == cluster.len() {
+                                takes_next = true;
+                            }
+                            // Otherwise the remainder of the cluster is the inline arg (e.g. `-p2222`).
+                            break;
+                        }
+                    }
+                    if takes_next && i + 1 < words.len() {
+                        i += 2;
+                        continue;
+                    }
                 }
                 i += 1;
                 continue;
@@ -1931,6 +2183,7 @@ pub fn extract_remote_or_container_command(
         let words = split_args(raw_segment);
         if let Some(exec_idx) = words.iter().position(|w| w == "exec") {
             let mut i = exec_idx + 1;
+            let mut seen_target = false;
             while i < words.len() {
                 let w = &words[i];
                 if w == "--" {
@@ -1947,6 +2200,8 @@ pub fn extract_remote_or_container_command(
                     break;
                 }
                 if w.starts_with('-') {
+                    // For `kubectl exec mypod -n prod -- rm`, flags can appear
+                    // AFTER the pod target before `--` or the remote command.
                     if !w.contains('=')
                         && is_container_exec_value_flag(w.as_str())
                         && i + 1 < words.len()
@@ -1955,16 +2210,18 @@ pub fn extract_remote_or_container_command(
                         i += 2;
                         continue;
                     }
+                    if !seen_target || executable == "kubectl" {
+                        i += 1;
+                        continue;
+                    }
+                }
+                if !seen_target {
+                    // First positional token is the container/pod target name.
+                    seen_target = true;
                     i += 1;
                     continue;
                 }
-                let rest = &words[i + 1..];
-                let cmd_slice = if rest.first().is_some_and(|t| t == "--") {
-                    &rest[1..]
-                } else {
-                    rest
-                };
-                let clean = cmd_slice.join(" ");
+                let clean = words[i..].join(" ");
                 let clean = clean.trim();
                 if !clean.is_empty() {
                     return Some(UnwrappedScript {
@@ -2144,7 +2401,31 @@ fn push_unique_flag(flags: &mut Vec<String>, fl: &str) {
     }
 }
 
+/// Resolves a raw command-position token to its normalized executable basename
+/// (lowercase, quotes/backslashes/extensions stripped) for per-segment tracking.
+fn normalize_exec_token(token: &str) -> String {
+    let unquoted = unquote_shell_word(token);
+    let basename = unquoted.rsplit(['/', '\\']).next().unwrap_or(&unquoted);
+    basename
+        .strip_suffix(".exe")
+        .or_else(|| basename.strip_suffix(".cmd"))
+        .or_else(|| basename.strip_suffix(".bat"))
+        .or_else(|| basename.strip_suffix(".sh"))
+        .unwrap_or(basename)
+        .to_ascii_lowercase()
+}
+
+fn interpreter_flags_for(exec: &str) -> (bool, &'static [&'static str]) {
+    INTERPRETERS
+        .iter()
+        .find(|(interp, _)| *interp == exec)
+        .map(|(_, fls)| (true, *fls))
+        .unwrap_or((false, &[]))
+}
+
 /// Tokenize command, classify spans, extract inline code, and generate masked text.
+/// Tracks the active executable per compound segment so `echo ok && rm -rf /etc`
+/// or `cd /tmp && python -c '...'` never inherits the first segment's data/interpreter state.
 pub fn classify_and_mask(
     command: &str,
     executable: &str,
@@ -2161,15 +2442,23 @@ pub fn classify_and_mask(
     let mut prev_token_is_data_flag = false;
     let mut prev_token_is_inline_flag = false;
 
-    let is_interpreter = INTERPRETERS.iter().any(|(interp, _)| *interp == executable);
-    let inline_flags = INTERPRETERS
-        .iter()
-        .find(|(interp, _)| *interp == executable)
-        .map(|(_, flags)| *flags)
-        .unwrap_or(&[]);
+    let mut seg_exec = executable.to_string();
+    let (mut is_interpreter, mut inline_flags) = interpreter_flags_for(&seg_exec);
 
     while i < bytes.len() {
-        // Skip whitespace
+        // Newline / CR also starts a fresh command segment.
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            i += 1;
+            in_command_pos = true;
+            prev_token_is_data_flag = false;
+            prev_token_is_inline_flag = false;
+            seg_exec.clear();
+            is_interpreter = false;
+            inline_flags = &[];
+            continue;
+        }
+
+        // Skip horizontal whitespace
         if bytes[i].is_ascii_whitespace() {
             i += 1;
             continue;
@@ -2191,7 +2480,7 @@ pub fn classify_and_mask(
             continue;
         }
 
-        // Command separator (;, &&, ||, |)
+        // Command separator (;, &&, ||, |, &)
         if bytes[i] == b';' || bytes[i] == b'&' || bytes[i] == b'|' {
             let start = i;
             if (bytes[i] == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&')
@@ -2204,6 +2493,9 @@ pub fn classify_and_mask(
             in_command_pos = true;
             prev_token_is_data_flag = false;
             prev_token_is_inline_flag = false;
+            seg_exec.clear();
+            is_interpreter = false;
+            inline_flags = &[];
             spans.push(Span {
                 kind: SpanKind::Executed,
                 start,
@@ -2232,7 +2524,18 @@ pub fn classify_and_mask(
                 ""
             };
 
-            if prev_token_is_inline_flag && is_interpreter {
+            if in_command_pos {
+                // Quoted executable name (e.g. 'rm'): NEVER mask command position!
+                seg_exec = normalize_exec_token(token_text);
+                (is_interpreter, inline_flags) = interpreter_flags_for(&seg_exec);
+                spans.push(Span {
+                    kind: SpanKind::Executed,
+                    start,
+                    end: i,
+                    text: token_text.to_string(),
+                });
+                in_command_pos = false;
+            } else if prev_token_is_inline_flag && is_interpreter {
                 // Inline code: DO NOT mask, keep visible for pattern matching
                 spans.push(Span {
                     kind: SpanKind::InlineCode,
@@ -2241,7 +2544,7 @@ pub fn classify_and_mask(
                     text: token_text.to_string(),
                 });
                 unwrapped.push(UnwrappedScript {
-                    interpreter: executable.to_string(),
+                    interpreter: seg_exec.clone(),
                     code: inner.to_string(),
                 });
                 prev_token_is_inline_flag = false;
@@ -2260,7 +2563,6 @@ pub fn classify_and_mask(
                     text: token_text.to_string(),
                 });
             }
-            in_command_pos = false;
             prev_token_is_data_flag = false;
             continue;
         }
@@ -2303,7 +2605,18 @@ pub fn classify_and_mask(
                 ""
             };
 
-            if prev_token_is_inline_flag && is_interpreter {
+            if in_command_pos {
+                // Quoted executable name (e.g. "rm"): NEVER mask command position!
+                seg_exec = normalize_exec_token(token_text);
+                (is_interpreter, inline_flags) = interpreter_flags_for(&seg_exec);
+                spans.push(Span {
+                    kind: SpanKind::Executed,
+                    start,
+                    end: i,
+                    text: token_text.to_string(),
+                });
+                in_command_pos = false;
+            } else if prev_token_is_inline_flag && is_interpreter {
                 spans.push(Span {
                     kind: SpanKind::InlineCode,
                     start,
@@ -2311,7 +2624,7 @@ pub fn classify_and_mask(
                     text: token_text.to_string(),
                 });
                 unwrapped.push(UnwrappedScript {
-                    interpreter: executable.to_string(),
+                    interpreter: seg_exec.clone(),
                     code: inner.to_string(),
                 });
                 prev_token_is_inline_flag = false;
@@ -2323,8 +2636,7 @@ pub fn classify_and_mask(
                     end: i,
                     text: token_text.to_string(),
                 });
-            } else if prev_token_is_data_flag || in_command_pos || is_all_args_data_tool(executable)
-            {
+            } else if prev_token_is_data_flag || is_all_args_data_tool(&seg_exec) {
                 // Data argument: mask interior with spaces
                 let mask_end = i.saturating_sub(1);
                 if start + 1 < mask_end {
@@ -2347,7 +2659,6 @@ pub fn classify_and_mask(
                 });
             }
 
-            in_command_pos = false;
             prev_token_is_data_flag = false;
             continue;
         }
@@ -2465,7 +2776,17 @@ pub fn classify_and_mask(
                 text: token_text.to_string(),
             });
             if !is_env_assign {
-                in_command_pos = false;
+                let norm_exec = normalize_exec_token(token_text);
+                // Wrapper prefixes stay in command position so the wrapped real
+                // executable sets the segment's active identity.
+                if !matches!(
+                    norm_exec.as_str(),
+                    "sudo" | "env" | "command" | "nohup" | "nice" | "setsid"
+                ) {
+                    seg_exec = norm_exec;
+                    (is_interpreter, inline_flags) = interpreter_flags_for(&seg_exec);
+                    in_command_pos = false;
+                }
             }
         } else if prev_token_is_inline_flag && is_interpreter {
             spans.push(Span {
@@ -2475,11 +2796,11 @@ pub fn classify_and_mask(
                 text: token_text.to_string(),
             });
             unwrapped.push(UnwrappedScript {
-                interpreter: executable.to_string(),
+                interpreter: seg_exec.clone(),
                 code: token_text.to_string(),
             });
             prev_token_is_inline_flag = false;
-        } else if prev_token_is_data_flag || is_all_args_data_tool(executable) {
+        } else if prev_token_is_data_flag || is_all_args_data_tool(&seg_exec) {
             for b in &mut masked_bytes[token_start..i] {
                 *b = b' ';
             }
@@ -2526,16 +2847,21 @@ pub fn analyze_command_with_cwd(command: &str, initial_cwd: &str) -> CommandCont
     let mut segments: Vec<CommandSegment> = Vec::new();
     let mut top_shell_codes: Vec<String> = Vec::new();
 
-    let raw_segs = split_compound_segments(command);
-    let mut current_cwd = if initial_cwd.is_empty() {
+    let (primary_segs, extra_segs) = split_compound_segments_dual(command);
+    let initial_norm_cwd = if initial_cwd.is_empty() {
         ".".to_string()
     } else {
         initial_cwd.to_string()
     };
+    let mut current_cwd = initial_norm_cwd.clone();
 
     let mut prev_raw_seg: Option<String> = None;
 
-    for seg in &raw_segs {
+    for (seg, advance_cwd) in primary_segs
+        .iter()
+        .map(|s| (s, true))
+        .chain(extra_segs.iter().map(|s| (s, false)))
+    {
         let clean = strip_redirections(seg);
         let (seg_norm, _, _) = strip_wrappers(&clean);
         let (seg_exec, seg_sub) = extract_executable_and_subcommand(&seg_norm);
@@ -2586,13 +2912,20 @@ pub fn analyze_command_with_cwd(command: &str, initial_cwd: &str) -> CommandCont
         }
 
         // 3. Virtual CWD tracking and target resolution
-        let seg_cwd = current_cwd.clone();
+        let seg_cwd = if advance_cwd {
+            current_cwd.clone()
+        } else {
+            initial_norm_cwd.clone()
+        };
         let mut seg_resolved_targets = Vec::new();
 
         if seg_exec == "cd" || seg_exec == "pushd" {
             let target = seg_args.first().map(String::as_str).unwrap_or("~");
-            current_cwd = resolve_cd_path(&current_cwd, target);
-            seg_resolved_targets.push(current_cwd.clone());
+            let next_cwd = resolve_cd_path(&seg_cwd, target);
+            if advance_cwd {
+                current_cwd = next_cwd.clone();
+            }
+            seg_resolved_targets.push(next_cwd);
         } else {
             for arg in &seg_args {
                 let resolved = resolve_operand_target(&seg_cwd, arg);
